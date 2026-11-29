@@ -91,6 +91,8 @@ export const CATALOG: CatalogItem[] = [
   c('シーテッドカーフレイズ', '脚', 10, 20, 2.5, 0, ['ふくらはぎ'], [], 'machine', ['calf', false, 1, 0]),
   // 肩
   c('ショルダープレス', '肩', 6, 10, 2.5, 2, ['肩前部'], ['上腕三頭筋', '肩側部'], 'barbell', ['vertical_push', true, 2, 2]),
+  c('マシンショルダープレス', '肩', 8, 12, 2.5, 1, ['肩前部'], ['上腕三頭筋', '肩側部'], 'machine', ['vertical_push', true, 2, 0]),
+  c('スミスマシンショルダープレス', '肩', 6, 10, 2.5, 2, ['肩前部'], ['上腕三頭筋', '肩側部'], 'machine', ['vertical_push', true, 2, 1]),
   c('ダンベルショルダープレス', '肩', 8, 12, 2, 2, ['肩前部'], ['上腕三頭筋', '肩側部'], 'dumbbell', ['vertical_push', true, 1, 2]),
   c('サイドレイズ', '肩', 10, 20, 1, 0, ['肩側部'], [], 'dumbbell', ['shoulder_abduction', false, 0, 1]),
   c('ケーブルサイドレイズ', '肩', 10, 20, 1, 0, ['肩側部'], [], 'machine', ['shoulder_abduction', false, 0, 1], true),

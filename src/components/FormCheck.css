@@ -12,7 +12,7 @@
 .fc-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .fc-title { margin: 0; font-size: 18px; min-width: 0; overflow-wrap: anywhere; }
 .fc-guide { margin: 4px 0 0; font-size: 14px; overflow-wrap: anywhere; }
-.fc-note { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+.fc-note { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
 .fc-body {
   flex: 1;
   min-height: 0;
@@ -75,7 +75,7 @@
 .fc-armed-list { padding-left: 1.2em; }
 .fc-empty { padding: 16px; display: flex; flex-direction: column; gap: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
 .fc-empty p { margin: 0; }
-.fc-from-file { align-self: flex-start; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-strong); }
+.fc-from-file { align-self: flex-start; font-size: 14px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border-strong); }
 
 /* 待機中：外周 12px の色枠と中央の短い語（色だけに頼らない） */
 .fc-frame {
@@ -107,7 +107,7 @@
 .fc-chip-cond {
   position: absolute; top: 8px; left: 8px;
   padding: 2px 8px; border-radius: 999px;
-  font-size: 12px; font-weight: 600; color: #fff;
+  font-size: 14px; font-weight: 600; color: #fff;
 }
 .fc-chip-cond-ok { background: var(--status-ok-bg); }
 .fc-chip-cond-caution { background: var(--status-caution-bg); }

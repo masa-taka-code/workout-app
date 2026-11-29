@@ -28,6 +28,7 @@ import {
   restoreSession, withoutLastSet,
 } from '../components/todayLogic'
 import type { UndoState } from '../components/todayLogic'
+import { condSummary } from '../condSummary'
 import './Today.css'
 
 const CONDITIONS: { value: Condition; label: string }[] = [
@@ -318,10 +319,23 @@ export default function Today({ data, setData }: ScreenProps) {
               </button>
             ))}
           </div>
+          <div className="today-bw">
+            <span className="muted">体重</span>
+            <NumInput
+              mode="decimal"
+              step={0.1}
+              label="体重 (kg)"
+              className="today-bw-input"
+              placeholder="任意"
+              value={session?.bodyWeight ?? 0}
+              onChange={n => updateSession(s => ({ ...s, bodyWeight: n > 0 ? n : undefined }))}
+            />
+            <span className="muted">kg</span>
+          </div>
         </div>
       ) : (
         <button type="button" className="today-cond" aria-expanded={false} onClick={() => setCondOpen(true)}>
-          調子：{condLabel} <span aria-hidden="true">▸</span>
+          {condSummary(condLabel, session?.bodyWeight)} <span aria-hidden="true">▸</span>
         </button>
       )}
 
@@ -577,7 +591,7 @@ export default function Today({ data, setData }: ScreenProps) {
       )}
 
       <div className="card">
-        <h2 className="card-title">メモ・体重</h2>
+        <h2 className="card-title">メモ</h2>
         <textarea
           rows={3}
           aria-label="今日のメモ"
@@ -585,19 +599,6 @@ export default function Today({ data, setData }: ScreenProps) {
           value={session?.note ?? ''}
           onChange={e => updateSession(s => ({ ...s, note: e.target.value }))}
         />
-        <div className="today-bw">
-          <label htmlFor="body-weight">体重</label>
-          <NumInput
-            mode="decimal"
-            step={0.1}
-            label="体重 (kg)"
-            className="today-bw-input"
-            placeholder="任意"
-            value={session?.bodyWeight ?? 0}
-            onChange={n => updateSession(s => ({ ...s, bodyWeight: n > 0 ? n : undefined }))}
-          />
-          <span className="muted">kg</span>
-        </div>
       </div>
 
       {visible.length > 0 && (
