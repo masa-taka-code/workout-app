@@ -224,7 +224,7 @@ const SLOTS: Record<SplitDayKind, Slot[]> = {
 }
 
 /** 候補の点数の重み（すべて設計値・暫定。根拠のある数値ではない。substitute.ts と同じ考え方） */
-const SCORE = { pattern: 100, patternStep: 10, unknownPattern: 50, compound: 30, loadability: 5, lengthened: 5, equipmentRepeat: -8 }
+const SCORE = { pattern: 100, patternStep: 10, unknownPattern: 50, compound: 30, loadability: 5, lengthened: 5, equipmentRepeat: -8, pinned: 1000 }
 
 /** 1日の種目数の上限。時間の上限から決める（TARGET_SETS_PER_ITEM セット前後を確保。設計値・暫定） */
 export function maxItemsForMinutes(minutes: number | undefined, restSeconds: number): number {
@@ -269,9 +269,11 @@ export interface MissingSlot {
  */
 export function selectExercises(
   kinds: SplitDayKind[], exercises: Exercise[], catalog: CatalogItem[],
-  opts: { maxItems?: number; focus?: Muscle[] } = {},
+  opts: { maxItems?: number; focus?: Muscle[]; pinned?: string[] } = {},
 ): { days: string[][]; missing: MissingSlot[] } {
   const focus = new Set(opts.focus ?? [])
+  const pinned = new Set(opts.pinned ?? [])
+  const pinnedExs = exercises.filter(e => pinned.has(e.id))
   const ownedNames = new Set(exercises.map(e => e.name))
   const days: string[][] = []
   const missing: MissingSlot[] = []
@@ -285,7 +287,16 @@ export function selectExercises(
     const indexed = SLOTS[kind].map((slot, idx) => ({ slot, idx }))
       .filter(({ slot }) => !slot.focusOnly || focus.has(slot.muscle))
     const isFocus = ({ slot }: { slot: Slot }) => focus.has(slot.muscle) || (slot.also !== undefined && focus.has(slot.also))
-    const ordered = [...indexed.filter(isFocus), ...indexed.filter(s => !isFocus(s))]
+    // ユーザーが足した種目（pinned）が入る枠は、いちばん先に残す（枠の型が合うときだけ。設計値・暫定）
+    const isPinnedSlot = ({ slot }: { slot: Slot }) => pinnedExs.some(e => {
+      const at = attrs(e, catalog)
+      return e.primary.includes(slot.muscle) && (at.pattern === undefined || slot.patterns.includes(at.pattern))
+    })
+    const ordered = [
+      ...indexed.filter(isPinnedSlot),
+      ...indexed.filter(x => !isPinnedSlot(x) && isFocus(x)),
+      ...indexed.filter(x => !isPinnedSlot(x) && !isFocus(x)),
+    ]
     const limit = Math.max(1, opts.maxItems ?? MAX_ITEMS_PER_DAY)
     const kept = ordered.slice(0, limit)
 
@@ -321,7 +332,8 @@ export function selectExercises(
           (pi < 0 ? SCORE.unknownPattern : SCORE.pattern - SCORE.patternStep * pi) +
           (at.compound ? SCORE.compound : 0) + SCORE.loadability * at.loadability +
           (at.lengthened ? SCORE.lengthened : 0) +
-          (usedEquipment.has(ex.equipment ?? 'other') ? SCORE.equipmentRepeat : 0)
+          (usedEquipment.has(ex.equipment ?? 'other') ? SCORE.equipmentRepeat : 0) +
+          (pinned.has(ex.id) ? SCORE.pinned : 0)
         return { ex, exIdx, at, score }
       })
       scored.sort((a, b) => b.score - a.score || a.exIdx - b.exIdx)
@@ -481,7 +493,7 @@ export interface BuildResult {
  */
 export function buildSplitPlan(
   data: AppData, catalog: CatalogItem[], today: string,
-  opts: { type: SplitType; kinds: SplitDayKind[]; minutes?: number; focus?: Muscle[]; weekdays?: number[] },
+  opts: { type: SplitType; kinds: SplitDayKind[]; minutes?: number; focus?: Muscle[]; weekdays?: number[]; pinned?: string[] },
 ): BuildResult {
   const minutes = opts.minutes ?? SESSION_MINUTES_DEFAULT
   const focus = opts.focus && opts.focus.length > 0 ? [...new Set(opts.focus)] : undefined
@@ -490,19 +502,23 @@ export function buildSplitPlan(
   const rest = data.restSeconds
   const base = maxItemsForMinutes(minutes, rest)
   const sets = setsCapForMinutes(minutes, rest)
-  let best: { sel: ReturnType<typeof selectExercises>; alloc: Allocation; key: [number, number] } | undefined
+  let best: { sel: ReturnType<typeof selectExercises>; alloc: Allocation; key: [number, number, number] } | undefined
   for (let m = base; m <= MAX_ITEMS_PER_DAY; m++) {
     if (m > base && m * MIN_SETS_PER_EX > sets) break
-    const sel = selectExercises(opts.kinds, data.exercises, catalog, { maxItems: m, focus })
+    const sel = selectExercises(opts.kinds, data.exercises, catalog, { maxItems: m, focus, pinned: opts.pinned })
     const alloc = allocateSets(
       opts.kinds.map((kind, i) => ({ kind, exerciseIds: sel.days[i] })),
       data.exercises, data.weeklyTargets, { restSeconds: rest, minutes, focus },
     )
     const gap = (list: Shortfall[]) => list.reduce((a, x) => a + (x.target - x.projected), 0)
-    const key: [number, number] = [gap(alloc.shortfalls.filter(x => focus?.includes(x.muscle))), gap(alloc.shortfalls)]
-    if (!best || key[0] < best.key[0] - EPS || (Math.abs(key[0] - best.key[0]) <= EPS && key[1] < best.key[1] - EPS)) {
-      best = { sel, alloc, key }
-    }
+    // 比べる順（辞書順。設計値・暫定）：週0セットの筋肉の数 → 重点の筋肉の不足 → 全体の不足の合計
+    const zero = alloc.shortfalls.filter(x => x.projected <= EPS).length
+    const key: [number, number, number] = [zero, gap(alloc.shortfalls.filter(x => focus?.includes(x.muscle))), gap(alloc.shortfalls)]
+    const better = !best || key.some((k, i) => {
+      const b = (best as NonNullable<typeof best>).key
+      return k < b[i] - EPS && key.slice(0, i).every((kk, j) => Math.abs(kk - b[j]) <= EPS)
+    })
+    if (better) best = { sel, alloc, key }
   }
   const { sel, alloc } = best as NonNullable<typeof best>
   const assigned = opts.weekdays ? assignWeekdays(opts.kinds, opts.weekdays) : undefined
@@ -575,4 +591,26 @@ export function reallocate(plan: SplitPlan, data: AppData, today: string): Split
 /** メニューがあれば週の初めの組み直しを行った AppData を返す（App.tsx の週の見直し用） */
 export function withReallocatedPlan(data: AppData, today: string): AppData {
   return data.splitPlan ? { ...data, splitPlan: reallocate(data.splitPlan, data, today) } : data
+}
+
+/** 1回の時間の選択肢（分）（設計値・暫定） */
+export const MINUTES_STEPS = [45, 60, 75, 90]
+
+/**
+ * 1回の時間を延ばせば不足が減る場合の案内。次の段以降の時間で組み直し、不足の筋肉の数が減る最初の時間を返す。
+ * 延ばしても減らなければ undefined。fixed は、その時間にすると不足でなくなる筋肉。
+ */
+export function suggestLongerMinutes(
+  data: AppData, catalog: CatalogItem[], today: string,
+  opts: { type: SplitType; kinds: SplitDayKind[]; minutes: number; focus?: Muscle[]; pinned?: string[] },
+): { minutes: number; fixed: Muscle[] } | undefined {
+  const now = buildSplitPlan(data, catalog, today, opts).shortfalls
+  if (now.length === 0) return undefined
+  for (const m of MINUTES_STEPS.filter(x => x > opts.minutes)) {
+    const next = buildSplitPlan(data, catalog, today, { ...opts, minutes: m }).shortfalls
+    const left = new Set(next.map(x => x.muscle))
+    const fixed = now.map(x => x.muscle).filter(x => !left.has(x))
+    if (next.length < now.length && fixed.length > 0) return { minutes: m, fixed }
+  }
+  return undefined
 }

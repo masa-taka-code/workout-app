@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import type { Exercise, ScreenProps } from '../types'
 import { BODY_PARTS, EQUIPMENTS } from '../types'
-import { doneSets } from '../logic'
+import { doneSets, localToday } from '../logic'
 import { uid } from '../storage'
 import { CATALOG, catalogToExercise } from '../catalog'
+import { dayLetter, planHasExercise, planVerdict, removeExerciseFromPlans, swapWithPrevious } from '../splitUi'
+import { projectedVolume, SPLIT_DAY_LABELS } from '../split'
 import ExerciseForm from '../components/ExerciseForm'
 import { newDraft } from '../components/exerciseValidation'
 import type { ExerciseDraft } from '../components/exerciseValidation'
@@ -12,7 +14,7 @@ import './Exercises.css'
 /** 編集中の対象：'new' は新規追加、それ以外は種目の id */
 type Editing = 'new' | string | null
 
-export default function Exercises({ data, setData }: ScreenProps) {
+export default function Exercises({ data, setData, onOpenSplit }: ScreenProps) {
   const [editing, setEditing] = useState<Editing>(null)
   const [browsing, setBrowsing] = useState(false)
 
@@ -43,8 +45,9 @@ export default function Exercises({ data, setData }: ScreenProps) {
     const msg = n > 0
       ? `この種目の記録が${n}回あります。種目を削除しても過去の記録は残りますが、分析と目標算出には使われなくなります。削除しますか？`
       : '削除しますか？'
-    if (!window.confirm(msg)) return
-    setData(prev => ({ ...prev, exercises: prev.exercises.filter(e => e.id !== ex.id) }))
+    const inPlan = planHasExercise(data.splitPlan, ex.id)
+    if (!window.confirm(inPlan ? `${msg}\n週のメニューからも外れます。` : msg)) return
+    setData(prev => removeExerciseFromPlans({ ...prev, exercises: prev.exercises.filter(e => e.id !== ex.id) }, ex.id))
     setEditing(null)
   }
 
@@ -69,6 +72,7 @@ export default function Exercises({ data, setData }: ScreenProps) {
   return (
     <section className="screen">
       <h1 className="screen-title">種目</h1>
+      <PlanCard data={data} setData={setData} onOpenSplit={onOpenSplit} />
       <div className="ex-actions">
         <button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>＋ 追加</button>
         <button type="button" className="btn" aria-expanded={browsing} onClick={() => setBrowsing(b => !b)}>カタログから選ぶ</button>
@@ -126,5 +130,60 @@ export default function Exercises({ data, setData }: ScreenProps) {
         )
       })}
     </section>
+  )
+}
+
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0]
+const DAY_NAMES = ['日', '月', '火', '水', '木', '金', '土']
+
+/** 種目タブの先頭：週のメニューのカード（日ごとの並び、見る・変える、組み直す、1つ前に戻す） */
+function PlanCard({ data, setData, onOpenSplit }: ScreenProps) {
+  const plan = data.splitPlan
+  if (!plan) {
+    return (
+      <div className="card">
+        <h2 className="card-title">週のメニュー</h2>
+        <p className="muted">週のメニューはまだありません</p>
+        {onOpenSplit && <button type="button" className="btn ex-plan-btn" onClick={() => onOpenSplit('new')}>メニューを組む</button>}
+      </div>
+    )
+  }
+  const verdict = planVerdict(projectedVolume(plan, data.exercises), data.weeklyTargets)
+  const todayW = new Date(`${localToday()}T00:00:00`).getDay()
+  const hasWeekdays = plan.days.every(d => d.weekday !== undefined)
+  const cells = hasWeekdays
+    ? WEEK_ORDER.map(w => ({ key: String(w), head: DAY_NAMES[w], day: plan.days.find(d => d.weekday === w), today: w === todayW }))
+    : plan.days.map((d, i) => ({ key: d.id, head: `${i + 1}日目`, day: d, today: false }))
+  return (
+    <div className="card">
+      <div className="card-head">
+        <h2 className="card-title">週のメニュー</h2>
+        <span className="muted">週{plan.days.length}回</span>
+      </div>
+      <ul className={`ex-week${hasWeekdays ? '' : ' ex-week-seq'}`}>
+        {cells.map(c => (
+          <li key={c.key} className={`ex-weekcell${c.day ? ' ex-weekcell-on' : ''}${c.today ? ' ex-weekcell-today' : ''}`}>
+            <span className="ex-weekhead">{c.head}</span>
+            <span className="ex-weekmark">{c.day ? dayLetter(plan, c.day) : '休み'}</span>
+            {c.day && !hasWeekdays && <span className="ex-weekkind">{SPLIT_DAY_LABELS[c.day.kind]}</span>}
+            {c.today && <span className="ex-weektoday">今日</span>}
+          </li>
+        ))}
+      </ul>
+      <p className="ex-plan-verdict">
+        {verdict.inRange === verdict.total
+          ? `${verdict.total}の筋肉がすべて目標の範囲内`
+          : `${verdict.total}の筋肉のうち${verdict.inRange}が目標の範囲内`}
+      </p>
+      {onOpenSplit && (
+        <div className="ex-plan-btns">
+          <button type="button" className="btn ex-plan-btn" onClick={() => onOpenSplit('view')}>見る・変える</button>
+          <button type="button" className="btn ex-plan-btn" onClick={() => onOpenSplit('new')}>組み直す</button>
+        </div>
+      )}
+      {data.previousSplitPlan && (
+        <button type="button" className="btn btn-ghost ex-plan-btn" onClick={() => setData(prev => swapWithPrevious(prev))}>1つ前のメニューに戻す</button>
+      )}
+    </div>
   )
 }

@@ -154,3 +154,30 @@
 
 .today-bw { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
 .today-bw .today-bw-input { width: 96px; flex: none; }
+
+/* 週のメニュー：「今日のメニュー B 下半身／変える」の1行、予定の並び、空の状態 */
+.today-menu { display: flex; flex-direction: column; gap: 8px; }
+.today-menuline { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.today-menu-label { color: var(--muted); font-size: var(--fs-body); font-weight: 600; }
+.today-menu-name { font-size: var(--fs-label); font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+.today-menu-change {
+  margin-left: auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-body);
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.today-menu-change:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.today-daymenu { gap: 8px; }
+.today-daymenu .btn { min-height: 48px; text-align: left; padding: 0 12px; }
+.today-start { margin-top: 4px; }
+.today-empty-plan { border-style: solid; border-color: var(--border); background: var(--surface); }
+.today-empty-title { font-size: var(--fs-label); font-weight: 700; color: var(--text); margin-bottom: 8px; }
+.today-empty-plan p { font-size: var(--fs-body); }
+.today-pick-one { width: 100%; margin-top: 12px; }

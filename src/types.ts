@@ -187,6 +187,8 @@ export interface AppData {
   formCamera?: 'user' | 'environment'
   /** 分割法のメニュー。未設定は「メニューなし」 */
   splitPlan?: SplitPlan
+  /** 1つ前のメニュー（作り直しの取り消し用。1つだけ持つ） */
+  previousSplitPlan?: SplitPlan
 }
 
 /** 保存した詳細レポート */
@@ -202,4 +204,6 @@ export interface SavedFormReport {
 export interface ScreenProps {
   data: AppData
   setData: (update: (prev: AppData) => AppData) => void
+  /** 週のメニュー作りの画面を開く（記録・種目の画面から。'view' は今のメニューを見る・変える、'new' は組み直す） */
+  onOpenSplit?: (mode: 'view' | 'new') => void
 }

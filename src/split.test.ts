@@ -4,7 +4,7 @@ import { SESSION_CAP, WEEKLY_MAX, WEEKLY_MIN } from './logic'
 import {
   allocateSets, assignWeekdays, baseSetsFor, buildSplitPlan, dayForDate, dayMuscles, estimateMinutes, MAX_SETS_PER_EX,
   maxItemsForMinutes, MIN_SETS_PER_EX, muscleFrequency, nextSplitDay, projectedVolume, reallocate, selectExercises,
-  splitOptions, withReallocatedPlan,
+  splitOptions, suggestLongerMinutes, withReallocatedPlan,
 } from './split'
 import { defaultData } from './storage'
 import type { AppData, Exercise, Muscle, Session, SplitDayKind, SplitPlan } from './types'
@@ -358,5 +358,54 @@ describe('メニューを組む・週の初めの組み直し', () => {
     expect(withReallocatedPlan(d, TODAY)).toBe(d)
     const { data } = base()
     expect(withReallocatedPlan(data, TODAY).splitPlan?.allocatedWeek).toBe('2026-11-30')
+  })
+})
+
+describe('種目数の選び方と pinned（週0セットの筋肉を優先）', () => {
+  const kinds3 = splitOptions(3)[0].kinds
+  const withCalf = (): { data: AppData; calfId: string } => {
+    const d = defaultData()
+    const calf = CATALOG.find(c => c.name === 'カーフレイズ')!
+    return { data: { ...d, exercises: [...d.exercises, { ...catalogToExercise(calf), id: 'calf' }] }, calfId: 'calf' }
+  }
+  const zeros = (r: ReturnType<typeof buildSplitPlan>) => r.shortfalls.filter(s => s.projected <= 1e-9).map(s => s.muscle)
+
+  it('週3回・全身・60分で、カーフレイズを pinned にするとふくらはぎが0セットにならない', () => {
+    const { data, calfId } = withCalf()
+    const plain = buildSplitPlan(data, CATALOG, TODAY, { type: 'full', kinds: kinds3 })
+    const pinned = buildSplitPlan(data, CATALOG, TODAY, { type: 'full', kinds: kinds3, pinned: [calfId] })
+    expect(pinned.projected['ふくらはぎ'] ?? 0).toBeGreaterThan(0)
+    expect(pinned.plan.days.every(d => d.items.some(i => i.exerciseId === calfId))).toBe(true)
+    expect(zeros(pinned).length).toBeLessThanOrEqual(zeros(plain).length)
+  })
+  it('0セットの筋肉が減るほうの種目数が選ばれる（既定の10種目・週3回・全身で、ふくらはぎ以外が0にならない）', () => {
+    const data = defaultData()
+    const r = buildSplitPlan(data, CATALOG, TODAY, { type: 'full', kinds: kinds3 })
+    // 登録済みにふくらはぎの種目がなくても、あるもの（腹筋以外）で0セットの数が最小になる案を選ぶ
+    expect(zeros(r)).toEqual(['腹筋'])
+    expect(r.projected['ふくらはぎ'] ?? 0).toBeGreaterThan(0)
+  })
+  it('pinned に存在しない id を渡しても壊れない。pinned の種目は枠から外れても1日1回だけ入る', () => {
+    const { data } = withCalf()
+    const r = buildSplitPlan(data, CATALOG, TODAY, { type: 'full', kinds: kinds3, pinned: ['ghost', 'calf'] })
+    for (const d of r.plan.days) expect(d.items.filter(i => i.exerciseId === 'calf')).toHaveLength(1)
+  })
+  it('時間を延ばす案内：不足の筋肉が減る最初の時間を返し、減らなければ undefined', () => {
+    const data = defaultData()
+    const base = { type: 'full' as const, kinds: kinds3, minutes: 45 }
+    const hint = suggestLongerMinutes(data, CATALOG, TODAY, base)
+    const now = buildSplitPlan(data, CATALOG, TODAY, base).shortfalls.length
+    if (hint) {
+      expect(hint.minutes).toBeGreaterThan(45)
+      expect(hint.fixed.length).toBeGreaterThan(0)
+      expect(buildSplitPlan(data, CATALOG, TODAY, { ...base, minutes: hint.minutes }).shortfalls.length).toBeLessThan(now)
+    }
+    // 最長（90分）からはもう延ばせない
+    expect(suggestLongerMinutes(data, CATALOG, TODAY, { ...base, minutes: 90 })).toBeUndefined()
+  })
+  it('不足がなければ案内なし', () => {
+    const data: AppData = { ...defaultData(), exercises: rich() }
+    const r = buildSplitPlan(data, CATALOG, TODAY, { type: 'upper_lower', kinds: splitOptions(4)[0].kinds, minutes: 90 })
+    if (r.shortfalls.length === 0) expect(suggestLongerMinutes(data, CATALOG, TODAY, { type: 'upper_lower', kinds: splitOptions(4)[0].kinds, minutes: 90 })).toBeUndefined()
   })
 })

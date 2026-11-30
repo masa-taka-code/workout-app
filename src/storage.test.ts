@@ -255,6 +255,13 @@ describe('normalizeData（分割法のメニュー）', () => {
     expect(withPlan({ type: 'ほげ', days: [day()] })?.splitPlan).toBeUndefined()
     expect(withPlan({ type: 'full', days: 'x' })?.splitPlan).toBeUndefined()
   })
+  it('previousSplitPlan も同じ補正を通り、ないか壊れていればキーを持たない', () => {
+    const plan = { type: 'full', days: [day()] }
+    const ok = normalizeData({ ...base(), exercises: [{ id: 'a', name: 'a', primary: ['胸'] }], previousSplitPlan: plan })
+    expect(ok?.previousSplitPlan?.days[0].items).toEqual([{ exerciseId: 'a', sets: 3 }])
+    expect('previousSplitPlan' in (normalizeData(base()) ?? {})).toBe(false)
+    expect('previousSplitPlan' in (normalizeData({ ...base(), previousSplitPlan: 'x' }) ?? {})).toBe(false)
+  })
   it('知らない kind の日は捨て、日が0になれば splitPlan ごと消える', () => {
     const d = withPlan({ type: 'full', days: [day({ kind: 'ほげ' }), day({ id: 'd2' })] })
     expect(d?.splitPlan?.days.map(x => x.id)).toEqual(['d2'])

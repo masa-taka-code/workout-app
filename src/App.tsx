@@ -14,6 +14,9 @@ import Settings from './screens/Settings'
 import ErrorBoundary from './components/ErrorBoundary'
 import TabIcon from './components/TabIcon'
 import UndoToast from './components/UndoToast'
+import SplitPlanner from './components/SplitPlanner'
+import type { ConfirmedInfo } from './components/SplitPlanner'
+import { undoConfirm } from './splitUi'
 
 const TABS = [
   { id: 'today', label: '記録', Screen: Today },
@@ -74,6 +77,10 @@ export default function App() {
       return { sessions, message: sessions.length === 1 ? message : `${sessions.length}件の記録を削除しました` }
     })
 
+  // 週のメニュー作りの画面と、確定したあと5秒だけ出す取り消し
+  const [splitSheet, setSplitSheet] = useState<'view' | 'new' | null>(null)
+  const [splitUndo, setSplitUndo] = useState<ConfirmedInfo | null>(null)
+
   // 同じタブで落ちた場合も作り直せるように、戻すたびに番号を変えて ErrorBoundary を新しくする
   const [resetCount, setResetCount] = useState(0)
   const resetToToday = () => {
@@ -86,7 +93,7 @@ export default function App() {
   return (
     <>
       <ErrorBoundary key={`${tab}-${resetCount}`} onReset={resetToToday}>
-        {tab === 'history' ? <History data={data} setData={setData} onDeleted={onDeleted} /> : <Screen data={data} setData={setData} />}
+        {tab === 'history' ? <History data={data} setData={setData} onDeleted={onDeleted} /> : <Screen data={data} setData={setData} onOpenSplit={setSplitSheet} />}
       </ErrorBoundary>
       {deleted && (
         <UndoToast
@@ -98,6 +105,28 @@ export default function App() {
             setDeleted(null)
           }}
           onExpire={() => setDeleted(null)}
+        />
+      )}
+      {splitSheet && (
+        <SplitPlanner
+          data={data}
+          setData={setData}
+          today={localToday()}
+          mode={splitSheet}
+          onClose={() => setSplitSheet(null)}
+          onConfirmed={setSplitUndo}
+        />
+      )}
+      {splitUndo && (
+        <UndoToast
+          above
+          message={splitUndo.message}
+          onUndo={() => {
+            const snap = splitUndo.snapshot
+            setData(prev => undoConfirm(prev, snap, localToday()))
+            setSplitUndo(null)
+          }}
+          onExpire={() => setSplitUndo(null)}
         />
       )}
       <nav className="tabbar" aria-label="メニュー">

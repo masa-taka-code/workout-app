@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { AppData, Condition, Entry, Exercise, ScreenProps, Session, SetLog } from '../types'
+import type { AppData, Condition, Entry, Exercise, ScreenProps, Session, SetLog, SplitDay } from '../types'
 import { BODY_PARTS } from '../types'
 import { achieved, addVolume, bestE1rm, doneSets, historyFor, localToday, planExercise } from '../logic'
 import type { Volume } from '../logic'
@@ -29,6 +29,7 @@ import {
 } from '../components/todayLogic'
 import type { UndoState } from '../components/todayLogic'
 import { condSummary } from '../condSummary'
+import { dayLabel, planEntriesForDay, plannedDayFor, sessionHasDone, sessionPlanDay, swapTodayPlanDay } from '../splitUi'
 import './Today.css'
 
 const CONDITIONS: { value: Condition; label: string }[] = [
@@ -55,11 +56,15 @@ function previousText(entry: Entry | undefined): string | undefined {
     : sets.map(s => `${num(s.weight)}kg×${s.reps}`).join(', ')
 }
 
-export default function Today({ data, setData }: ScreenProps) {
+export default function Today({ data, setData, onOpenSplit }: ScreenProps) {
   const today = localToday()
   const session = data.sessions.find(s => s.date === today)
   const condition: Condition = session?.condition ?? 'normal'
   const [picking, setPicking] = useState(false)
+  // 週のメニュー：今日だけ選んだ別の日（画面の中の状態。保存しない）、メニューを使わない、日の選択を開いているか
+  const [dayOverride, setDayOverride] = useState<string | undefined>()
+  const [skipPlan, setSkipPlan] = useState(false)
+  const [dayMenuOpen, setDayMenuOpen] = useState(false)
   const [timerRun, setTimerRun] = useState<number | undefined>()  // 休憩開始ごとに増える番号
   // 休憩の開始時刻（動画撮影の自動終了時刻から数えるとき）。通常は undefined＝完了を押した時点から
   const [timerStartedAt, setTimerStartedAt] = useState<number | undefined>()
@@ -211,6 +216,14 @@ export default function Today({ data, setData }: ScreenProps) {
     announceUndo(`${ex.name}を外しました`)
   }
 
+  /** メニューの日を始める：その日の種目を Entry（splitDayId 付き）として今日の記録に作る。すでに種目があれば何もしない */
+  const startPlan = (day: SplitDay, focusExerciseId?: string) => {
+    const entries = planEntriesForDay(data, day, today, condition)
+    if (entries.length === 0) return
+    updateSession(s => (s.entries.length > 0 ? s : { ...s, entries }))
+    setFocusId(focusExerciseId ?? entries[0].exerciseId)
+  }
+
   const addedIds = new Set((session?.entries ?? []).map(e => e.exerciseId))
   const available = data.exercises.filter(e => !addedIds.has(e.id))
   const exById = new Map(data.exercises.map(e => [e.id, e]))
@@ -223,6 +236,27 @@ export default function Today({ data, setData }: ScreenProps) {
   const pos = currentSetPos(visible, focusId)
   const current = buildNextSet(visible, exById, focusId)
   const progress = progressCount(visible)
+
+  // 週のメニュー：今日の種目がまだ無ければ、順番で次の日を「予定」として並べる（開いただけでは保存しない）
+  const plan = data.splitPlan
+  const plannedDay = skipPlan ? undefined : plannedDayFor(data, session, today, dayOverride)
+  const plannedEntries = plannedDay ? planEntriesForDay(data, plannedDay, today, condition) : []
+  const startedDay = skipPlan ? undefined : sessionPlanDay(plan, session)
+  const menuDay = plannedEntries.length > 0 ? plannedDay : startedDay
+  const canChangeDay = !!plan && !!menuDay && plan.days.length > 1 && !sessionHasDone(session)
+  const shownProgress =
+    visible.length === 0 && plannedEntries.length > 0
+      ? { done: 0, total: plannedEntries.reduce((a, e) => a + e.sets.length, 0) }
+      : progress
+  const chooseDay = (dayId: string) => {
+    setDayMenuOpen(false)
+    if (plannedEntries.length > 0) setDayOverride(dayId)
+    else {
+      setUndo(null)
+      setFocusId(undefined)
+      setData(prev => swapTodayPlanDay(prev, today, dayId, condition))
+    }
+  }
 
   // 休憩中に入れる「さっきのセットの余力」。押した値は直前に完了したセットの rir に入る（同じ値をもう一度押すと未入力に戻る）
   const lastDoneSet = lastDone ? visible.find(e => e.exerciseId === lastDone.exerciseId)?.sets[lastDone.index] : undefined
@@ -286,18 +320,50 @@ export default function Today({ data, setData }: ScreenProps) {
       <CorruptNotice />
       <div className="today-head">
         <h1 className="screen-title">{dateLabel()}</h1>
-        {progress.total > 0 && <span className="today-progress-text">{progress.done} / {progress.total} セット</span>}
+        {shownProgress.total > 0 && <span className="today-progress-text">{shownProgress.done} / {shownProgress.total} セット</span>}
       </div>
-      {progress.total > 0 && (
+      {shownProgress.total > 0 && (
         <div
           className="today-progress"
           role="progressbar"
           aria-label="今日の進み具合"
           aria-valuemin={0}
-          aria-valuemax={progress.total}
-          aria-valuenow={progress.done}
+          aria-valuemax={shownProgress.total}
+          aria-valuenow={shownProgress.done}
         >
-          <div className="today-progress-fill" style={{ width: `${(progress.done / progress.total) * 100}%` }} />
+          <div className="today-progress-fill" style={{ width: `${(shownProgress.done / shownProgress.total) * 100}%` }} />
+        </div>
+      )}
+
+      {plan && menuDay && (
+        <div className="today-menu">
+          <div className="today-menuline">
+            <span className="today-menu-label">今日のメニュー</span>
+            <strong className="today-menu-name">{dayLabel(plan, menuDay)}</strong>
+            {canChangeDay && (
+              <button type="button" className="today-menu-change" aria-expanded={dayMenuOpen} onClick={() => setDayMenuOpen(o => !o)}>変える</button>
+            )}
+          </div>
+          {dayMenuOpen && (
+            <div className="card today-daymenu">
+              <p className="muted">今日だけ別の日にできます</p>
+              {plan.days.map(d => (
+                <button key={d.id} type="button" className="btn" aria-pressed={d.id === menuDay.id} onClick={() => chooseDay(d.id)}>
+                  {dayLabel(plan, d)}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  setDayMenuOpen(false)
+                  setSkipPlan(true)
+                }}
+              >
+                メニューを使わずに記録
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -339,11 +405,42 @@ export default function Today({ data, setData }: ScreenProps) {
         </button>
       )}
 
-      {visible.length === 0 && !picking && (
-        <div className="empty">
-          <p>まず種目を1つ選びましょう</p>
-          <button className="btn-add-main" onClick={() => setPicking(true)}>＋ 種目を追加</button>
-        </div>
+      {visible.length === 0 && !picking && plannedDay && plannedEntries.length > 0 && (
+        <>
+          {plannedEntries.map(e => {
+            const ex = exById.get(e.exerciseId)
+            if (!ex) return null
+            const set = e.sets[0]
+            return (
+              <article key={e.exerciseId} className="card today-rowcard">
+                <button type="button" className="today-row" aria-label={`${ex.name}から始める`} onClick={() => startPlan(plannedDay, e.exerciseId)}>
+                  <span className="today-rowname">{ex.name}</span>
+                  <span className="today-rowsub">
+                    {set && set.weight > 0 ? `${num(set.weight)}kg × ${set.reps}回 × ${e.sets.length}` : `初回 × ${e.sets.length}`}
+                  </span>
+                  <span className="today-rowcaret" aria-hidden="true">▸</span>
+                </button>
+              </article>
+            )
+          })}
+          <button type="button" className="btn-add-main today-start" onClick={() => startPlan(plannedDay)}>このメニューで始める</button>
+        </>
+      )}
+
+      {visible.length === 0 && !picking && !(plannedDay && plannedEntries.length > 0) && (
+        plan ? (
+          <div className="empty">
+            <p>まず種目を1つ選びましょう</p>
+            <button className="btn-add-main" onClick={() => setPicking(true)}>＋ 種目を追加</button>
+          </div>
+        ) : (
+          <div className="empty today-empty-plan">
+            <h2 className="today-empty-title">1週間のメニューを作りましょう</h2>
+            <p>週に何回できるかを選ぶと、各日の種目とセット数をアプリが組みます。既定のまま約1分で決められます。</p>
+            {onOpenSplit && <button className="btn-add-main" onClick={() => onOpenSplit('new')}>週のメニューを組む</button>}
+            <button className="btn btn-add-bottom today-pick-one" onClick={() => setPicking(true)}>種目を1つずつ選ぶ</button>
+          </div>
+        )
       )}
 
       {visible.map((entry, idx) => {

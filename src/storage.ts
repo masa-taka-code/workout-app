@@ -245,6 +245,11 @@ export function normalizeData(parsed: unknown): AppData | undefined {
     : normalizeSplitPlan(parsed.splitPlan, new Set(exercises.map(e => e.id)))
   if (splitPlan) out.splitPlan = splitPlan
   else delete out.splitPlan
+  const previousSplitPlan = parsed.previousSplitPlan === undefined
+    ? undefined
+    : normalizeSplitPlan(parsed.previousSplitPlan, new Set(exercises.map(e => e.id)))
+  if (previousSplitPlan) out.previousSplitPlan = previousSplitPlan
+  else delete out.previousSplitPlan
   return out
 }
 
