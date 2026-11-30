@@ -9,7 +9,10 @@ import type { AppData, Condition, Entry, Exercise, Muscle, Session, SetLog, Targ
 
 /** 週の部分セット数の下限の目安（Schoenfeld 2017：量に比例して増える。Pelland 2024：明確な頭打ちなし） */
 export const WEEKLY_MIN = 10
-/** 週の部分セット数の上限：研究上の上限ではなくアプリの目安（Pelland では 19〜29 セットは効率が低い段階） */
+/**
+ * 週の部分セット数の上限：研究上の上限ではなくアプリの目安。
+ * Pelland 2025（Sports Med、PMID 41343037。抄録で確認：量が増えるほど伸びは小さくなる）。19〜29セットで効率が低いという記述は抄録で確認できず
+ */
 export const WEEKLY_MAX = 20
 /**
  * 1 回のセッションで 1 つの筋肉に割り当てる部分セットの目安。
@@ -287,6 +290,9 @@ export function rampWeeklyTargets(data: AppData, today: string): AppData['weekly
 /**
  * 今日この種目の目標を決める。
  * @param plannedToday 今日すでに組んだ種目による部分セット数（同じ筋肉の 1 回あたり上限を守るため）
+ * @param baseSets 分割法のメニューで決めたこの種目のセット数。渡すと標準セット数の代わりに基準にし、
+ *   adjustSetsForVolume の ±1 は使わない（メニューが週目標に合わせて決めたセット数との二重調整を防ぐ）。
+ *   デロードは baseSets − 1（最小 1）。重量・レップの判定（suggestTarget）は前回の予定セット数を見るので変わらない
  */
 export function planExercise(
   ex: Exercise,
@@ -294,6 +300,7 @@ export function planExercise(
   today: string,
   condition: Condition = 'normal',
   plannedToday: Volume = {},
+  baseSets?: number,
 ): Target {
   const history = historyFor(ex.id, data.sessions, today)
   const { bias } = rirBias(ex.id, data, today)
@@ -307,7 +314,9 @@ export function planExercise(
   if (amrap) notes.push('最終セットは限界テスト')
 
   let sets = target.sets
-  if (target.kind !== 'deload') {
+  if (baseSets !== undefined) {
+    sets = target.kind === 'deload' ? Math.max(1, baseSets - 1) : Math.max(1, baseSets)
+  } else if (target.kind !== 'deload') {
     const thisWeek = weekStart(today)
     const lastWeek = volumeBetween(data.sessions, data.exercises, addDays(thisWeek, -7), thisWeek)
     const adj = adjustSetsForVolume(ex, sets, lastWeek, data.weeklyTargets)

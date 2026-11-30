@@ -4,6 +4,7 @@ import { useAppData } from './storage'
 import { localToday, weekStart } from './logic'
 import { restoreSession } from './components/todayLogic'
 import { nextWeeklyTargets } from './weekly'
+import { withReallocatedPlan } from './split'
 import type { ScreenProps, Session } from './types'
 import Today from './screens/Today'
 import History from './screens/History'
@@ -45,7 +46,7 @@ export default function App() {
       setData(prev =>
         weekStart(today) === prev.lastRampWeek
           ? prev
-          : { ...prev, weeklyTargets: nextWeeklyTargets(prev, today), lastRampWeek: weekStart(today) },
+          : withReallocatedPlan({ ...prev, weeklyTargets: nextWeeklyTargets(prev, today), lastRampWeek: weekStart(today) }, today),
       )
     }
     review()

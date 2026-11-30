@@ -104,6 +104,8 @@ export interface Entry {
   /** このセッション開始時に提示された目標（達成率の計算に使う） */
   target?: Target
   feedback?: Feedback
+  /** 分割法のメニュー（SplitPlan）の日から組んだ記録の印。メニューの日の id。手で足した記録には付けない */
+  splitDayId?: string
 }
 
 export interface Session {
@@ -114,6 +116,41 @@ export interface Session {
   bodyWeight?: number
   condition?: Condition
   note?: string
+}
+
+/** 分割法の日の種類 */
+export const SPLIT_DAY_KINDS = ['full', 'upper', 'lower', 'push', 'pull', 'legs'] as const
+export type SplitDayKind = (typeof SPLIT_DAY_KINDS)[number]
+
+/** 分割の種類（週の回数ごとの案。src/split.ts の splitOptions を参照） */
+export const SPLIT_TYPES = ['full', 'upper_lower', 'full_upper_lower', 'ppl', 'upper_lower_ppl'] as const
+export type SplitType = (typeof SPLIT_TYPES)[number]
+
+export interface SplitItem {
+  exerciseId: string
+  /** この日のこの種目のセット数（週の初めに組み直す） */
+  sets: number
+}
+
+export interface SplitDay {
+  id: string
+  kind: SplitDayKind
+  /** 予定の曜日のめやす（0=日〜6=土）。未設定は曜日なし。次にやる日は曜日ではなく順番で決める */
+  weekday?: number
+  /** 並び順どおり（多関節 → 単関節） */
+  items: SplitItem[]
+}
+
+/** 分割法のメニュー。AppData.splitPlan が未設定なら「メニューなし」 */
+export interface SplitPlan {
+  type: SplitType
+  days: SplitDay[]
+  /** 1回の時間の上限（分）。未設定は SESSION_MINUTES_DEFAULT */
+  minutes?: number
+  /** 重点の筋肉（不足のとき先にセットを割り振る） */
+  focus?: Muscle[]
+  /** セット数を最後に組み直した週の月曜日（YYYY-MM-DD） */
+  allocatedWeek?: string
 }
 
 export interface AppData {
@@ -148,6 +185,8 @@ export interface AppData {
   formVoice?: boolean
   /** 撮影に使うカメラ（最後に使ったもの）。未設定は内カメラ */
   formCamera?: 'user' | 'environment'
+  /** 分割法のメニュー。未設定は「メニューなし」 */
+  splitPlan?: SplitPlan
 }
 
 /** 保存した詳細レポート */

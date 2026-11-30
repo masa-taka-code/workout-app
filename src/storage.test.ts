@@ -229,3 +229,77 @@ describe('loadData（壊れたデータの退避）', () => {
     expect(store.has(CORRUPT)).toBe(false)
   })
 })
+
+describe('normalizeData（分割法のメニュー）', () => {
+  const withPlan = (splitPlan: unknown, exIds = ['a', 'b']) =>
+    normalizeData({
+      ...base(),
+      exercises: exIds.map(id => ({ id, name: id, primary: ['胸'] })),
+      splitPlan,
+    })
+  const day = (extra: Record<string, unknown> = {}) => ({ id: 'd1', kind: 'full', items: [{ exerciseId: 'a', sets: 3 }], ...extra })
+
+  it('splitPlan のない古いデータはそのまま読め、キーも持たない', () => {
+    const d = normalizeData(base())
+    expect(d).toBeDefined()
+    expect('splitPlan' in (d ?? {})).toBe(false)
+    expect(normalizeData({ ...base(), splitPlan: undefined })?.splitPlan).toBeUndefined()
+  })
+  it('正しいメニューはそのまま残る', () => {
+    const plan = { type: 'upper_lower', minutes: 75, focus: ['胸'], allocatedWeek: '2026-11-30', days: [day({ weekday: 1 })] }
+    expect(withPlan(plan)?.splitPlan).toEqual(plan)
+  })
+  it('オブジェクトでない・知らない type・days が配列でないメニューは捨てる', () => {
+    expect(withPlan('x')?.splitPlan).toBeUndefined()
+    expect(withPlan([day()])?.splitPlan).toBeUndefined()
+    expect(withPlan({ type: 'ほげ', days: [day()] })?.splitPlan).toBeUndefined()
+    expect(withPlan({ type: 'full', days: 'x' })?.splitPlan).toBeUndefined()
+  })
+  it('知らない kind の日は捨て、日が0になれば splitPlan ごと消える', () => {
+    const d = withPlan({ type: 'full', days: [day({ kind: 'ほげ' }), day({ id: 'd2' })] })
+    expect(d?.splitPlan?.days.map(x => x.id)).toEqual(['d2'])
+    const none = withPlan({ type: 'full', days: [day({ kind: 'ほげ' }), null] })
+    expect(none?.splitPlan).toBeUndefined()
+    expect(normalizeData({ ...base(), exercises: [], splitPlan: { type: 'full', days: [] } })?.splitPlan).toBeUndefined()
+  })
+  it('消した種目（exercises にない exerciseId）と同じ日の重複はメニューから外す', () => {
+    const d = withPlan({ type: 'full', days: [day({ items: [{ exerciseId: 'a', sets: 3 }, { exerciseId: 'gone', sets: 3 }, { exerciseId: 'a', sets: 4 }, { exerciseId: 'b', sets: 2 }] })] })
+    expect(d?.splitPlan?.days[0].items).toEqual([{ exerciseId: 'a', sets: 3 }, { exerciseId: 'b', sets: 2 }])
+  })
+  it('範囲外のセット数は 1〜5 に収め、小数は丸め、数でなければ 2 にする', () => {
+    const items = [
+      { exerciseId: 'a', sets: 99 }, { exerciseId: 'b', sets: 0 }, { exerciseId: 'a2', sets: 2.6 }, { exerciseId: 'a3', sets: 'x' },
+    ]
+    const d = withPlan({ type: 'full', days: [day({ items })] }, ['a', 'b', 'a2', 'a3'])
+    expect(d?.splitPlan?.days[0].items.map(i => i.sets)).toEqual([5, 1, 3, 2])
+  })
+  it('weekday は 0〜6 の整数以外を削除し、重複は2つ目以降を削除。id の重複・欠けは振り直す', () => {
+    const d = withPlan({
+      type: 'full',
+      days: [day({ weekday: 1 }), day({ weekday: 1 }), day({ id: 'd3', weekday: 9 }), day({ id: '', weekday: 2.5 })],
+    })
+    const days = d?.splitPlan?.days ?? []
+    expect(days.map(x => x.weekday)).toEqual([1, undefined, undefined, undefined])
+    expect(new Set(days.map(x => x.id)).size).toBe(4)
+    expect(days.every(x => typeof x.id === 'string' && x.id !== '')).toBe(true)
+  })
+  it('minutes・focus・allocatedWeek は型が違えば削除し、focus は知らない筋肉を捨てる', () => {
+    const bad = withPlan({ type: 'full', days: [day()], minutes: 'x', focus: 'x', allocatedWeek: 5 })?.splitPlan
+    expect(bad).toEqual({ type: 'full', days: [day()] })
+    const f = withPlan({ type: 'full', days: [day()], minutes: -5, focus: ['胸', 'ほげ', '胸', 3], allocatedWeek: 'きのう' })?.splitPlan
+    expect(f?.focus).toEqual(['胸'])
+    expect(f?.minutes).toBeUndefined()
+    expect(f?.allocatedWeek).toBeUndefined()
+  })
+  it('記録の splitDayId：文字列は残し、それ以外は外す（記録そのものは残す）', () => {
+    const d = normalizeData({
+      ...base(),
+      sessions: [{ id: 's', date: '2026-11-20', entries: [
+        { exerciseId: 'a', sets: [], splitDayId: 'd1' }, { exerciseId: 'b', sets: [], splitDayId: 5 }, { exerciseId: 'c', sets: [], splitDayId: '' },
+      ] }],
+    })
+    const es = d?.sessions[0].entries ?? []
+    expect(es.map(e => e.splitDayId)).toEqual(['d1', undefined, undefined])
+    expect(es.every(e => !('splitDayId' in e) || typeof e.splitDayId === 'string')).toBe(true)
+  })
+})

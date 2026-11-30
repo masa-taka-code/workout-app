@@ -313,3 +313,33 @@ describe('推定1RMの傾向（デロードの誤判定を減らす）', () => {
     expect(e1rmTrend('bench', bench, [...series(flat).slice(0, 5), session(TODAY, [entry([s(60, 5, 2)])])], TODAY)).toBeUndefined()
   })
 })
+
+describe('planExercise の baseSets（分割法のメニューのセット数）', () => {
+  // 先週の胸は3セット < 10 なので、baseSets なしなら +1 される（上の「今日の計画」と同じ状況）
+  const d = data([session('2026-11-17', [entry([s(60, 10, 2), s(60, 10, 2), s(60, 10, 2)])])])
+  it('baseSets を渡すとメニューのセット数になり、adjustSetsForVolume の ±1 は入らない', () => {
+    expect(planExercise(bench, d, '2026-11-24').sets).toBe(4)
+    expect(planExercise(bench, d, '2026-11-24', 'normal', {}, 3).sets).toBe(3)
+    expect(planExercise(bench, d, '2026-11-24', 'normal', {}, 5).sets).toBe(5)
+  })
+  it('baseSets を渡しても、1回あたりの上限（SESSION_CAP）は残る', () => {
+    expect(planExercise(bench, d, '2026-11-24', 'normal', { 胸: 8 }, 5).sets).toBe(2)
+  })
+  it('デロードは baseSets − 1（最小1）', () => {
+    const miss = { kind: 'reps' as const, weight: 60, reps: 9, sets: 3, rir: 2, reason: '' }
+    const missed = () => entry([s(60, 8, 1), s(60, 7, 0), s(60, 6, 0)], miss)
+    const dd = data([session('2026-11-20', [missed()]), session('2026-11-22', [missed()])])
+    expect(planExercise(bench, dd, '2026-11-24').kind).toBe('deload')
+    expect(planExercise(bench, dd, '2026-11-24', 'normal', {}, 4).sets).toBe(3)
+    expect(planExercise(bench, dd, '2026-11-24', 'normal', {}, 1).sets).toBe(1)
+  })
+  it('前回の予定セット数が今回と違っても、全セットが上限に届けば重量を上げる（last.target.sets を見る）', () => {
+    const lastTarget = { kind: 'reps' as const, weight: 60, reps: 10, sets: 4, rir: 2, reason: '' }
+    const last = entry([s(60, 10, 2), s(60, 10, 2), s(60, 10, 2), s(60, 10, 2)], lastTarget)
+    const t = planExercise(bench, data([session('2026-11-20', [last])]), '2026-11-24', 'normal', {}, 3)
+    expect(t).toMatchObject({ kind: 'increase', weight: 62.5, sets: 3 })
+    // 前回の予定は4セットなのに3セットしかこなしていなければ上げない
+    const short = entry([s(60, 10, 2), s(60, 10, 2), s(60, 10, 2)], lastTarget)
+    expect(planExercise(bench, data([session('2026-11-20', [short])]), '2026-11-24', 'normal', {}, 3).kind).toBe('reps')
+  })
+})

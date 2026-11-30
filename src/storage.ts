@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { AppData, Entry, Exercise, Muscle, Session, SetLog } from './types'
-import { MUSCLES } from './types'
+import type { AppData, Entry, Exercise, Muscle, Session, SetLog, SplitDay, SplitDayKind, SplitPlan, SplitType } from './types'
+import { MUSCLES, SPLIT_DAY_KINDS, SPLIT_TYPES } from './types'
+import { MAX_SETS_PER_EX, MIN_SETS_PER_EX } from './split'
 import { WEEKLY_MAX, WEEKLY_MIN } from './logic'
 import { CORRUPT_KEY } from './components/errorBackup'
 import type { BaselineMetric, BaselineStat, FormExerciseKey, PersonalBaseline } from './form/types'
@@ -87,7 +88,10 @@ function normalizeSet(v: unknown): SetLog | undefined {
 function normalizeEntry(v: unknown): Entry | undefined {
   if (!isObj(v) || typeof v.exerciseId !== 'string' || !Array.isArray(v.sets)) return undefined
   const sets = v.sets.map(normalizeSet).filter((x): x is SetLog => x !== undefined)
-  return { ...v, sets } as unknown as Entry
+  const out = { ...v, sets } as unknown as Entry
+  // メニューの印：空でない文字列以外は外す
+  if (v.splitDayId !== undefined && (typeof v.splitDayId !== 'string' || v.splitDayId === '')) delete out.splitDayId
+  return out
 }
 
 /** 壊れたセッションを補正する。日付が文字列でなければ捨てる。entries が配列でなければ空にして残す（メモ・体重を失わないため） */
@@ -169,6 +173,47 @@ function normalizeBaselines(v: unknown): AppData['formBaselines'] {
   return out
 }
 
+/**
+ * 分割法のメニューを整える（古いデータは splitPlan なし＝undefined のまま）。
+ * - オブジェクトでない・type が知らない値 → undefined（メニューなし）
+ * - 知らない kind の日は捨てる。日が 0 になれば undefined。id が無い・重複の日は新しい id を振る
+ * - 登録されていない種目（消した種目）・同じ日の重複は外す。セット数は整数にして 1〜MAX_SETS_PER_EX に収める
+ * - weekday は 0〜6 の整数以外は削除し、重なったら 2つ目以降を削除。minutes・focus・allocatedWeek は型が違えば削除
+ */
+function normalizeSplitPlan(v: unknown, exerciseIds: Set<string>): SplitPlan | undefined {
+  if (!isObj(v) || !(SPLIT_TYPES as readonly unknown[]).includes(v.type) || !Array.isArray(v.days)) return undefined
+  const usedIds = new Set<string>()
+  const usedWeekdays = new Set<number>()
+  const days: SplitDay[] = []
+  for (const raw of v.days as unknown[]) {
+    if (!isObj(raw) || !(SPLIT_DAY_KINDS as readonly unknown[]).includes(raw.kind)) continue
+    const id = typeof raw.id === 'string' && raw.id !== '' && !usedIds.has(raw.id) ? raw.id : uid()
+    usedIds.add(id)
+    const seen = new Set<string>()
+    const items = (Array.isArray(raw.items) ? (raw.items as unknown[]) : []).flatMap(it => {
+      if (!isObj(it) || typeof it.exerciseId !== 'string' || !exerciseIds.has(it.exerciseId) || seen.has(it.exerciseId)) return []
+      seen.add(it.exerciseId)
+      const sets = isNum(it.sets) ? Math.min(MAX_SETS_PER_EX, Math.max(1, Math.round(it.sets))) : MIN_SETS_PER_EX
+      return [{ exerciseId: it.exerciseId, sets }]
+    })
+    const day: SplitDay = { id, kind: raw.kind as SplitDayKind, items }
+    if (isNum(raw.weekday) && Number.isInteger(raw.weekday) && raw.weekday >= 0 && raw.weekday <= 6 && !usedWeekdays.has(raw.weekday)) {
+      day.weekday = raw.weekday
+      usedWeekdays.add(raw.weekday)
+    }
+    days.push(day)
+  }
+  if (days.length === 0) return undefined
+  const plan: SplitPlan = { type: v.type as SplitType, days }
+  if (isNum(v.minutes) && v.minutes > 0) plan.minutes = v.minutes
+  if (Array.isArray(v.focus)) {
+    const focus = [...new Set((v.focus as unknown[]).filter(isMuscle))]
+    if (focus.length > 0) plan.focus = focus
+  }
+  if (typeof v.allocatedWeek === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.allocatedWeek)) plan.allocatedWeek = v.allocatedWeek
+  return plan
+}
+
 /** 読み込んだ JSON を AppData に整える。形式が違えば undefined（読み込みと JSON インポートで共用）。壊れた要素は補正または捨てる */
 export function normalizeData(parsed: unknown): AppData | undefined {
   if (!isAppData(parsed)) return undefined
@@ -194,6 +239,12 @@ export function normalizeData(parsed: unknown): AppData | undefined {
   // 自分の基準：旧形式は読み替え、壊れた値は捨てる（無ければキー自体を持たない）
   if (parsed.formBaselines === undefined) delete out.formBaselines
   else out.formBaselines = normalizeBaselines(parsed.formBaselines)
+  // 分割法のメニュー：なければ未設定のまま。壊れていれば捨てる（記録は変えない）
+  const splitPlan = parsed.splitPlan === undefined
+    ? undefined
+    : normalizeSplitPlan(parsed.splitPlan, new Set(exercises.map(e => e.id)))
+  if (splitPlan) out.splitPlan = splitPlan
+  else delete out.splitPlan
   return out
 }
 
