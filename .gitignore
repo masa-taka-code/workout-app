@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# 合成ベンチの結果（コミットしない）
+bench-results

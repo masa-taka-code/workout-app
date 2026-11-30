@@ -8,7 +8,9 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bench": "vitest run --config vitest.bench.config.ts",
+    "bench:quick": "vitest run --config vitest.bench.config.ts --mode quick"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.2.3",
