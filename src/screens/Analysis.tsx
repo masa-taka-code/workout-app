@@ -11,8 +11,28 @@ import WeightAlert from '../components/WeightAlert'
 import MuscleBars from '../components/MuscleBars'
 import BodyMap from '../components/BodyMap'
 import { volumeHighlights } from '../bodymap'
+import MonthlyReport from '../components/MonthlyReport'
 
 const STORAGE_KEY = 'workout-app:analysis-exercise'
+const VIEW_KEY = 'workout-app:analysis-view'
+
+type View = 'week' | 'month'
+
+function loadView(): View {
+  try {
+    return localStorage.getItem(VIEW_KEY) === 'month' ? 'month' : 'week'
+  } catch {
+    return 'week'
+  }
+}
+
+function saveView(v: View) {
+  try {
+    localStorage.setItem(VIEW_KEY, v)
+  } catch {
+    // 保存できなくても表示には影響しない
+  }
+}
 
 const cssVar = (name: string, fallback: string) => {
   try {
@@ -55,6 +75,7 @@ export default function Analysis({ data }: ScreenProps) {
   const exercises = useMemo(() => exercisesWithHistory(data), [data])
   const weeks = useMemo(() => weeklySummary(data, today), [data, today])
 
+  const [view, setView] = useState<View>(loadView)
   const [saved, setSaved] = useState<string | null>(loadSaved)
   const exerciseId = exercises.find(e => e.id === saved)?.id ?? exercises[0]?.id
   const series = useMemo(() => (exerciseId ? exerciseSeries(exerciseId, data) : []), [exerciseId, data])
@@ -72,6 +93,12 @@ export default function Analysis({ data }: ScreenProps) {
   return (
     <section className="screen">
       <h1 className="screen-title">分析</h1>
+      <div className="seg" role="group" aria-label="表示する期間">
+        <button type="button" className="btn" aria-pressed={view === 'week'} onClick={() => { setView('week'); saveView('week') }}>週</button>
+        <button type="button" className="btn" aria-pressed={view === 'month'} onClick={() => { setView('month'); saveView('month') }}>月</button>
+      </div>
+      {view === 'month' ? <MonthlyReport data={data} today={today} /> : (
+      <>
       <WeightAlert data={data} today={today} />
       <WeeklyReview data={data} today={today} />
       <div className="card">
@@ -192,6 +219,8 @@ export default function Analysis({ data }: ScreenProps) {
           {thisWeekRate === undefined ? '今週はまだ目標つきの記録がありません' : `今週の目標達成率 ${Math.round(thisWeekRate * 100)}%`}
         </p>
       </div>
+      </>
+      )}
     </section>
   )
 }
