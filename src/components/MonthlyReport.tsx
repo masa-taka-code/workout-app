@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, XAxis, YAxis } from 'recharts'
-import { addMonths, daysInMonth, diffText, initialMonth, monthReport, monthStartOffset, signed } from '../monthly'
+import { FULL_REPORT_MIN_DAYS, FULL_REPORT_MIN_SESSIONS, addMonths, daysInMonth, diffText, initialMonth, monthReport, monthStartOffset, signed } from '../monthly'
 import type { GrowthItem, MonthReport } from '../monthly'
 import type { AppData } from '../types'
 import MuscleBars from './MuscleBars'
@@ -188,7 +188,13 @@ export default function MonthlyReport({ data, today }: Props) {
           </div>
 
           {r.state === 'sparse' && (
-            <p className="empty">記録が2回以上ある月に、筋肉ごとのセット数と種目の伸びが出ます。</p>
+            <p className="empty">
+              {r.stats.sessions < FULL_REPORT_MIN_SESSIONS && r.elapsedDays < FULL_REPORT_MIN_DAYS
+                ? `記録が${FULL_REPORT_MIN_SESSIONS}回以上あり、月の${FULL_REPORT_MIN_DAYS}日目になると、筋肉ごとの量を出します。`
+                : r.stats.sessions < FULL_REPORT_MIN_SESSIONS
+                  ? `記録が${FULL_REPORT_MIN_SESSIONS}回以上ある月に、筋肉ごとの量を出します。`
+                  : `月の${FULL_REPORT_MIN_DAYS}日目から、筋肉ごとの量を出します。`}
+            </p>
           )}
         </>
       )}
@@ -203,7 +209,7 @@ export default function MonthlyReport({ data, today }: Props) {
               <p className="mr-allgood">{r.muscles.length}の筋肉がすべて目標の範囲内でした ◎</p>
             ) : (
               <>
-                <p className="mr-lead">目標の範囲内 <b>{inRange.length} / {r.muscles.length}</b>。目標から外れた筋肉：</p>
+                <p className="mr-lead">目標の範囲内は{r.muscles.length}のうち<b>{inRange.length}</b>。外れている筋肉は次のとおりです。</p>
                 <MuscleBars items={off} weekEnded={!r.isCurrent} />
               </>
             )}

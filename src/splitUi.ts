@@ -6,8 +6,9 @@ import type { CatalogItem } from './catalog'
 import type { AppData, Condition, Entry, Exercise, Muscle, Schedule, Session, SetLog, SplitDay, SplitPlan } from './types'
 import { MUSCLES } from './types'
 import { WEEKLY_MAX, addVolume, planExercise, weeklyTarget } from './logic'
+import { muscleLevel } from './components/analysisView'
 import type { Volume } from './logic'
-import { MAX_SETS_PER_EX, SPLIT_DAY_LABELS, nextSplitDay } from './split'
+import { MAX_SETS_PER_EX, SPLIT_DAY_LABELS, dayHasExercises, nextSplitDay } from './split'
 import type { Shortfall } from './split'
 
 const EPS = 1e-9
@@ -72,11 +73,21 @@ export function planEntriesForDay(data: AppData, day: SplitDay, today: string, c
  */
 export function plannedDayFor(data: AppData, session: Session | undefined, today: string, overrideId?: string): SplitDay | undefined {
   const plan = data.splitPlan
-  if (!plan || !isTodayBlank(session)) return undefined
+  if (!plan || !isTodayBlank(session) || session?.noPlan) return undefined
   const day = (overrideId ? plan.days.find(d => d.id === overrideId) : undefined) ?? nextSplitDay(data, today)
   if (!day) return undefined
-  const ids = new Set(data.exercises.map(e => e.id))
-  return day.items.some(i => ids.has(i.exerciseId)) ? day : undefined
+  return dayHasExercises(day, data) ? day : undefined
+}
+
+/**
+ * 「メニューを使わずに記録」：始めた記録（完了セットなし）からメニュー由来の種目を外し、今日はメニューを使わない印（noPlan）を付ける。
+ * 完了セットがある・今日の記録がないときは何も変えない（記録がないときは画面の中の状態だけで足りる）。
+ */
+export function skipTodayPlan(data: AppData, today: string): AppData {
+  const cur = data.sessions.find(s => s.date === today)
+  if (!cur || sessionHasDone(cur)) return data
+  const next: Session = { ...cur, entries: cur.entries.filter(e => !e.splitDayId), noPlan: true }
+  return { ...data, sessions: data.sessions.map(s => (s === cur ? next : s)) }
 }
 
 /** 記録の中のメニューの日（splitDayId が plan にある最初のもの） */
@@ -105,6 +116,8 @@ export function swapTodayPlanDay(data: AppData, today: string, dayId: string, co
 // ---------- 確定・取り消し ----------
 
 export interface PlanSnapshot {
+  /** 確定した日（YYYY-MM-DD）。取り消すときに、日付をまたいでも確定時の今日の記録を扱うため */
+  today: string
   splitPlan: SplitPlan | undefined
   previousSplitPlan: SplitPlan | undefined
   schedule: Schedule | undefined
@@ -136,7 +149,7 @@ export function confirmPlan(
     sessions = isEmptySession(next) ? sessions.filter(s => s !== cur) : sessions.map(s => (s === cur ? next : s))
   }
   const snapshot: PlanSnapshot = {
-    splitPlan: data.splitPlan, previousSplitPlan: data.previousSplitPlan, schedule: data.schedule,
+    today, splitPlan: data.splitPlan, previousSplitPlan: data.previousSplitPlan, schedule: data.schedule,
     todaySession: restoreToday ? cur : undefined, restoreToday,
   }
   const out: AppData = { ...data, sessions, splitPlan: plan }
@@ -148,8 +161,17 @@ export function confirmPlan(
   return { data: out, mode, snapshot }
 }
 
-/** confirmPlan の取り消し。メニュー・1つ前・予定の曜日を戻し、入れ替えた今日の記録も戻す */
-export function undoConfirm(data: AppData, snap: PlanSnapshot, today: string): AppData {
+/** 取り消すとき、入れ替えた今日の記録を戻せるか。確定の日の記録に完了セットができていたら戻さない（その記録を守るため） */
+export function canRestoreToday(data: AppData, snap: PlanSnapshot): boolean {
+  if (!snap.restoreToday || !snap.todaySession) return false
+  return !sessionHasDone(data.sessions.find(s => s.date === snap.today))
+}
+
+/**
+ * confirmPlan の取り消し。メニュー・1つ前・予定の曜日を戻し、入れ替えた今日の記録も戻す。
+ * 日付は確定時の値（snap.today）。取り消すまでに今日の記録に完了セットができていたら、記録は戻さずメニューだけ戻す
+ */
+export function undoConfirm(data: AppData, snap: PlanSnapshot): AppData {
   const out: AppData = { ...data }
   if (snap.splitPlan) out.splitPlan = snap.splitPlan
   else delete out.splitPlan
@@ -157,8 +179,8 @@ export function undoConfirm(data: AppData, snap: PlanSnapshot, today: string): A
   else delete out.previousSplitPlan
   if (snap.schedule) out.schedule = snap.schedule
   else delete out.schedule
-  if (snap.restoreToday && snap.todaySession) {
-    out.sessions = [...data.sessions.filter(s => s.date !== today), snap.todaySession]
+  if (canRestoreToday(data, snap) && snap.todaySession) {
+    out.sessions = [...data.sessions.filter(s => s.date !== snap.today), snap.todaySession]
   }
   return out
 }
@@ -195,7 +217,7 @@ export function removeExerciseFromPlans(data: AppData, exerciseId: string): AppD
 export type PlanEdits = Record<string, number | null>
 export const editKey = (dayId: string, exerciseId: string) => `${dayId}:${exerciseId}`
 
-/** 手直しを反映したメニュー。セット数は 1〜MAX_SETS_PER_EX に収める */
+/** 手直しを反映したメニュー。セット数は 1〜MAX_SETS_PER_EX に収める。手で変えた項目には manual を付ける（週の初めの組み直しで上書きしない） */
 export function applyEdits(plan: SplitPlan, edits: PlanEdits): SplitPlan {
   return {
     ...plan,
@@ -205,7 +227,7 @@ export function applyEdits(plan: SplitPlan, edits: PlanEdits): SplitPlan {
         const e = edits[editKey(d.id, it.exerciseId)]
         if (e === null) return []
         if (e === undefined) return [it]
-        return [{ ...it, sets: Math.min(MAX_SETS_PER_EX, Math.max(1, Math.round(e))) }]
+        return [{ ...it, sets: Math.min(MAX_SETS_PER_EX, Math.max(1, Math.round(e))), manual: true }]
       }),
     })),
   }
@@ -216,18 +238,28 @@ export interface Verdict {
   inRange: number
   short: Muscle[]
   over: Muscle[]
+  /** 画面の3段階（analysisView の段階と同じ定義）：あと少し（目標の70%以上）／不足（70%未満） */
+  near: Muscle[]
+  low: Muscle[]
 }
 
-/** 筋肉ごとの週の見込みが目標の範囲内（目標以上・WEEKLY_MAX 以下）か数える */
+/** 筋肉ごとの週の見込みが目標の範囲内（目標以上・WEEKLY_MAX 以下）か数える。near・low は不足の筋肉を段階で分けたもの */
 export function planVerdict(volume: Volume, targets: AppData['weeklyTargets']): Verdict {
   const short: Muscle[] = []
   const over: Muscle[] = []
+  const near: Muscle[] = []
+  const low: Muscle[] = []
   for (const m of MUSCLES) {
     const v = volume[m] ?? 0
+    const t = weeklyTarget(targets, m)
     if (v > WEEKLY_MAX + EPS) over.push(m)
-    else if (v < weeklyTarget(targets, m) - EPS) short.push(m)
+    else if (v < t - EPS) {
+      short.push(m)
+      if (muscleLevel(v, t) === 'close') near.push(m)
+      else low.push(m)
+    }
   }
-  return { total: MUSCLES.length, inRange: MUSCLES.length - short.length - over.length, short, over }
+  return { total: MUSCLES.length, inRange: MUSCLES.length - short.length - over.length, short, over, near, low }
 }
 
 /** 目標に届かない筋肉（差の大きい順） */

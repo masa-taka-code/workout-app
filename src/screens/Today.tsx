@@ -29,7 +29,7 @@ import {
 } from '../components/todayLogic'
 import type { UndoState } from '../components/todayLogic'
 import { condSummary } from '../condSummary'
-import { dayLabel, planEntriesForDay, plannedDayFor, sessionHasDone, sessionPlanDay, swapTodayPlanDay } from '../splitUi'
+import { dayLabel, planEntriesForDay, plannedDayFor, sessionHasDone, sessionPlanDay, skipTodayPlan, swapTodayPlanDay } from '../splitUi'
 import './Today.css'
 
 const CONDITIONS: { value: Condition; label: string }[] = [
@@ -357,6 +357,9 @@ export default function Today({ data, setData, onOpenSplit }: ScreenProps) {
                 className="btn btn-ghost"
                 onClick={() => {
                   setDayMenuOpen(false)
+                  setUndo(null)
+                  // 始めた記録なら、メニュー由来の種目を外して「今日はメニューを使わない」印を保存する（再読み込みしても予定を出さない）
+                  setData(prev => skipTodayPlan(prev, today))
                   setSkipPlan(true)
                 }}
               >

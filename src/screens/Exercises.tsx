@@ -173,7 +173,7 @@ function PlanCard({ data, setData, onOpenSplit }: ScreenProps) {
       <p className="ex-plan-verdict">
         {verdict.inRange === verdict.total
           ? `${verdict.total}の筋肉がすべて目標の範囲内`
-          : `${verdict.total}の筋肉のうち${verdict.inRange}が目標の範囲内`}
+          : `◎ 範囲内 ${verdict.inRange}・○ あと少し ${verdict.near.length}・△ 不足 ${verdict.low.length}（${verdict.total}の筋肉）`}
       </p>
       {onOpenSplit && (
         <div className="ex-plan-btns">

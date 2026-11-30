@@ -31,6 +31,14 @@ export const WARMUP_MINUTES = 10
 /** 1日の種目数の下限・上限（設計値・暫定） */
 export const MIN_ITEMS_PER_DAY = 4
 export const MAX_ITEMS_PER_DAY = 8
+/** 時間が短くて合計セット数が足りないときの種目数の下限（設計値・暫定） */
+export const ABSOLUTE_MIN_ITEMS_PER_DAY = 2
+/** 1回の時間の既定（分）：週2〜3回は長めの75分、週4回以上は60分（設計値・暫定。論文の値ではない） */
+export const MINUTES_DEFAULT_FEW_DAYS = 75
+export const MINUTES_DEFAULT_MANY_DAYS = 60
+export function defaultMinutesFor(daysPerWeek: number): number {
+  return daysPerWeek <= 3 ? MINUTES_DEFAULT_FEW_DAYS : MINUTES_DEFAULT_MANY_DAYS
+}
 /** 種目数を決めるときに確保したい 1種目あたりの平均セット数（設計値・暫定。重点の筋肉に回す余裕を残す） */
 export const TARGET_SETS_PER_ITEM = 3
 
@@ -230,7 +238,11 @@ const SCORE = { pattern: 100, patternStep: 10, unknownPattern: 50, compound: 30,
 export function maxItemsForMinutes(minutes: number | undefined, restSeconds: number): number {
   if (minutes === undefined) return MAX_ITEMS_PER_DAY
   const cap = setsCapForMinutes(minutes, restSeconds)
-  return Math.max(MIN_ITEMS_PER_DAY, Math.min(MAX_ITEMS_PER_DAY, Math.floor(cap / TARGET_SETS_PER_ITEM)))
+  // 下限は 4 種目。ただし各種目の最小セット数（2）でも収まらない短い時間では、収まる数まで下げる（最低 2 種目）
+  const floorItems = cap >= MIN_ITEMS_PER_DAY * MIN_SETS_PER_EX
+    ? MIN_ITEMS_PER_DAY
+    : Math.min(MIN_ITEMS_PER_DAY, Math.max(ABSOLUTE_MIN_ITEMS_PER_DAY, Math.floor(cap / MIN_SETS_PER_EX)))
+  return Math.max(floorItems, Math.min(MAX_ITEMS_PER_DAY, Math.floor(cap / TARGET_SETS_PER_ITEM)))
 }
 
 /** 時間の上限に収まる 1日の合計セット数 */
@@ -385,19 +397,66 @@ export function estimateMinutes(items: SplitItem[], restSeconds: number): number
  * opts.focus の筋肉の不足を先に埋め、そのあと全体を埋める。届かない筋肉は shortfalls に返す。
  */
 export function allocateSets(
-  days: { kind: SplitDayKind; exerciseIds: string[] }[],
+  days: { kind: SplitDayKind; exerciseIds: string[]; /** 手で決めたセット数（種目の id → セット数）。割り振りで増やさず、週の上限を超えるときだけ減らす */ locked?: Record<string, number> }[],
   exercises: Exercise[],
   targets: AppData['weeklyTargets'],
   opts: { restSeconds: number; minutes?: number; focus?: Muscle[] },
 ): Allocation {
   const byId = new Map(exercises.map(e => [e.id, e]))
-  const exs: Exercise[][] = days.map(d => d.exerciseIds.map(id => byId.get(id)).filter((e): e is Exercise => e !== undefined))
-  const sets: number[][] = exs.map(list => list.map(() => MIN_SETS_PER_EX))
+  const exsAll: Exercise[][] = days.map(d => d.exerciseIds.map(id => byId.get(id)).filter((e): e is Exercise => e !== undefined))
+  const lockedOf = (d: number, ex: Exercise): number | undefined => {
+    const v = days[d].locked?.[ex.id]
+    return v === undefined ? undefined : Math.min(MAX_SETS_PER_EX, Math.max(1, Math.round(v)))
+  }
+  // 最初の置き方：すべての種目を MIN_SETS_PER_EX（手で決めた種目はその値）で置く。
+  // 週の上限（WEEKLY_MAX）を超える筋肉があれば、超えなくなるまで 1 つずつ直す（設計値）：
+  //   その筋肉が主働筋の種目から、自動の種目を優先して外す（なければ補助筋の種目。手で決めた種目は 1 セットずつ減らし、1 セットなら外す）。
+  //   外す種目は、その日のその筋肉の量が多い日 → 後ろの日 → 日の中で後ろの種目の順。置いた時点で上限内にしておくので、あとの +1 も上限内で止まる
+  const placed: (number | undefined)[][] = exsAll.map((list, d) => list.map((ex) => lockedOf(d, ex) ?? MIN_SETS_PER_EX))
+  const weekOf = (): Volume => {
+    let w: Volume = {}
+    exsAll.forEach((list, d) => list.forEach((ex, i) => {
+      const n = placed[d][i]
+      if (n !== undefined) w = addVolume(w, ex, n)
+    }))
+    return w
+  }
+  for (;;) {
+    const w = weekOf()
+    const m = MUSCLES.find(x => (w[x] ?? 0) > WEEKLY_MAX + EPS)
+    if (m === undefined) break
+    let pick: { d: number; i: number; rank: number[] } | undefined
+    for (const role of ['primary', 'secondary'] as const) {
+      for (const lockedPass of [false, true]) {
+        exsAll.forEach((list, d) => {
+          const dayAmount = list.reduce((a, ex, i) => {
+            const n = placed[d][i]
+            return n === undefined ? a : a + (ex.primary.includes(m) ? n : ex.secondary.includes(m) ? n / 2 : 0)
+          }, 0)
+          list.forEach((ex, i) => {
+            if (placed[d][i] === undefined || !ex[role].includes(m)) return
+            if ((lockedOf(d, ex) !== undefined) !== lockedPass) return
+            const rank = [dayAmount, d, i]
+            if (!pick || rank.some((r, k) => r > pick!.rank[k] && rank.slice(0, k).every((rr, j) => rr === pick!.rank[j]))) pick = { d, i, rank }
+          })
+        })
+        if (pick) break
+      }
+      if (pick) break
+    }
+    if (!pick) break
+    const cur = placed[pick.d][pick.i] as number
+    placed[pick.d][pick.i] = lockedOf(pick.d, exsAll[pick.d][pick.i]) !== undefined && cur > 1 ? cur - 1 : undefined
+  }
+  let week: Volume = weekOf()
+  // 置けた種目だけ残す
+  const keep = placed.map(row => row.map(v => v !== undefined))
+  const exs: Exercise[][] = exsAll.map((list, d) => list.filter((_, i) => keep[d][i]))
+  const sets: number[][] = placed.map(row => row.filter((v): v is number => v !== undefined))
+  const isLocked: boolean[][] = exs.map((list, d) => list.map(ex => lockedOf(d, ex) !== undefined))
   const dayVol: Volume[] = exs.map(() => ({}))
-  let week: Volume = {}
   exs.forEach((list, d) => list.forEach((ex, i) => {
     dayVol[d] = addVolume(dayVol[d], ex, sets[d][i])
-    week = addVolume(week, ex, sets[d][i])
   }))
   const cap = opts.minutes === undefined ? Infinity : setsCapForMinutes(opts.minutes, opts.restSeconds)
   const dayTotal = sets.map(s => s.reduce((a, b) => a + b, 0))
@@ -411,7 +470,7 @@ export function allocateSets(
     for (;;) {
       let best: { d: number; i: number; deficit: number; dayAmount: number; multi: boolean } | undefined
       exs.forEach((list, d) => list.forEach((ex, i) => {
-        if (sets[d][i] >= MAX_SETS_PER_EX || dayTotal[d] >= cap || !fits(d, ex)) return
+        if (isLocked[d][i] || sets[d][i] >= MAX_SETS_PER_EX || dayTotal[d] >= cap || !fits(d, ex)) return
         // 主働筋のうち、不足が最も大きい筋肉（対象の筋肉に限る）
         let deficit = 0
         let driver: Muscle | undefined
@@ -447,7 +506,7 @@ export function allocateSets(
   if (focusSet.size > 0) phase(focusSet)
   phase(undefined)
 
-  const items = exs.map((list, d) => list.map((ex, i): SplitItem => ({ exerciseId: ex.id, sets: sets[d][i] })))
+  const items = exs.map((list, d) => list.map((ex, i): SplitItem => ({ exerciseId: ex.id, sets: sets[d][i], ...(isLocked[d][i] ? { manual: true } : {}) })))
   const shortfalls: Shortfall[] = MUSCLES
     .map(m => ({ muscle: m, target: targetOf(m), projected: week[m] ?? 0 }))
     .filter(s => s.projected < s.target - EPS)
@@ -502,7 +561,7 @@ export function buildSplitPlan(
   const rest = data.restSeconds
   const base = maxItemsForMinutes(minutes, rest)
   const sets = setsCapForMinutes(minutes, rest)
-  let best: { sel: ReturnType<typeof selectExercises>; alloc: Allocation; key: [number, number, number] } | undefined
+  let best: { sel: ReturnType<typeof selectExercises>; alloc: Allocation; key: number[] } | undefined
   for (let m = base; m <= MAX_ITEMS_PER_DAY; m++) {
     if (m > base && m * MIN_SETS_PER_EX > sets) break
     const sel = selectExercises(opts.kinds, data.exercises, catalog, { maxItems: m, focus, pinned: opts.pinned })
@@ -511,9 +570,9 @@ export function buildSplitPlan(
       data.exercises, data.weeklyTargets, { restSeconds: rest, minutes, focus },
     )
     const gap = (list: Shortfall[]) => list.reduce((a, x) => a + (x.target - x.projected), 0)
-    // 比べる順（辞書順。設計値・暫定）：週0セットの筋肉の数 → 重点の筋肉の不足 → 全体の不足の合計
+    // 比べる順（辞書順。設計値・暫定）：週の上限を超える筋肉の数 → 週0セットの筋肉の数 → 重点の筋肉の不足 → 全体の不足の合計
     const zero = alloc.shortfalls.filter(x => x.projected <= EPS).length
-    const key: [number, number, number] = [zero, gap(alloc.shortfalls.filter(x => focus?.includes(x.muscle))), gap(alloc.shortfalls)]
+    const key = [alloc.over.length, zero, gap(alloc.shortfalls.filter(x => focus?.includes(x.muscle))), gap(alloc.shortfalls)]
     const better = !best || key.some((k, i) => {
       const b = (best as NonNullable<typeof best>).key
       return k < b[i] - EPS && key.slice(0, i).every((kk, j) => Math.abs(kk - b[j]) <= EPS)
@@ -548,7 +607,8 @@ export function dayForDate(plan: SplitPlan, date: string): SplitDay | undefined 
  * 次にやるメニューの日（順番 A→B→C→A…）。保存された記録から、today より前で
  * 「最後にメニューから行った日」（splitDayId があり、完了セットが1つ以上ある記録）の次を計算する。
  * 進み具合を数として持たないので、記録を消せば自然に戻る。該当する記録がない・日が消えている場合は最初の日。
- * 今日の記録は見ない（今日の記録中に表示が次の日へ切り替わらないようにするため）。plan に日がなければ undefined。
+ * 今日の記録は見ない（今日の記録中に表示が次の日へ切り替わらないようにするため）。
+ * 登録済みの種目が1つもない日は飛ばす。plan に日がない・どの日にも種目がなければ undefined。
  */
 export function nextSplitDay(data: AppData, today: string): SplitDay | undefined {
   const plan = data.splitPlan
@@ -559,10 +619,25 @@ export function nextSplitDay(data: AppData, today: string): SplitDay | undefined
       const e = s.entries[i]
       if (!e.splitDayId || !e.sets.some(x => x.done && x.reps > 0)) continue
       const idx = plan.days.findIndex(d => d.id === e.splitDayId)
-      if (idx >= 0) return plan.days[(idx + 1) % plan.days.length]
+      if (idx >= 0) return firstUsableFrom(plan, data, idx + 1)
     }
   }
-  return plan.days[0]
+  return firstUsableFrom(plan, data, 0)
+}
+
+/** 登録済みの種目が1つでもある日か（種目が1つもない日は順番で飛ばす） */
+export function dayHasExercises(day: SplitDay, data: AppData): boolean {
+  const ids = new Set(data.exercises.map(e => e.id))
+  return day.items.some(i => ids.has(i.exerciseId))
+}
+
+/** start 番目から順に見て、種目がある最初の日（一周しても無ければ undefined） */
+function firstUsableFrom(plan: SplitPlan, data: AppData, start: number): SplitDay | undefined {
+  for (let k = 0; k < plan.days.length; k++) {
+    const d = plan.days[(start + k) % plan.days.length]
+    if (dayHasExercises(d, data)) return d
+  }
+  return undefined
 }
 
 /** メニューの日の、その種目のセット数（planExercise の baseSets に渡す）。なければ undefined */
@@ -581,7 +656,12 @@ export function reallocate(plan: SplitPlan, data: AppData, today: string): Split
   if (plan.allocatedWeek === week) return plan
   const ids = new Set(data.exercises.map(e => e.id))
   const alloc = allocateSets(
-    plan.days.map(d => ({ kind: d.kind, exerciseIds: d.items.map(i => i.exerciseId).filter(id => ids.has(id)) })),
+    plan.days.map(d => {
+      const items = d.items.filter(i => ids.has(i.exerciseId))
+      const locked: Record<string, number> = {}
+      for (const i of items) if (i.manual) locked[i.exerciseId] = i.sets
+      return { kind: d.kind, exerciseIds: items.map(i => i.exerciseId), locked }
+    }),
     data.exercises, data.weeklyTargets,
     { restSeconds: data.restSeconds, minutes: plan.minutes ?? SESSION_MINUTES_DEFAULT, focus: plan.focus },
   )

@@ -99,7 +99,10 @@ function normalizeSession(v: unknown): Session | undefined {
   if (!isObj(v) || typeof v.date !== 'string') return undefined
   const rawEntries: unknown[] = Array.isArray(v.entries) ? v.entries : []
   const entries = rawEntries.map(normalizeEntry).filter((x): x is Entry => x !== undefined)
-  return { ...v, entries } as unknown as Session
+  const out = { ...v, entries } as unknown as Session
+  // メニューを使わない印：true 以外は外す
+  if (v.noPlan !== undefined && v.noPlan !== true) delete out.noPlan
+  return out
 }
 
 const FORM_KEYS: FormExerciseKey[] = ['squat', 'bench', 'curl', 'rdl', 'ohp', 'lateral', 'pulldown', 'ohext', 'bss']
@@ -177,7 +180,7 @@ function normalizeBaselines(v: unknown): AppData['formBaselines'] {
  * 分割法のメニューを整える（古いデータは splitPlan なし＝undefined のまま）。
  * - オブジェクトでない・type が知らない値 → undefined（メニューなし）
  * - 知らない kind の日は捨てる。日が 0 になれば undefined。id が無い・重複の日は新しい id を振る
- * - 登録されていない種目（消した種目）・同じ日の重複は外す。セット数は整数にして 1〜MAX_SETS_PER_EX に収める
+ * - 登録されていない種目（消した種目）・同じ日の重複は外す。セット数は整数にして 1〜MAX_SETS_PER_EX に収める。manual は true のときだけ残す
  * - weekday は 0〜6 の整数以外は削除し、重なったら 2つ目以降を削除。minutes・focus・allocatedWeek は型が違えば削除
  */
 function normalizeSplitPlan(v: unknown, exerciseIds: Set<string>): SplitPlan | undefined {
@@ -194,7 +197,7 @@ function normalizeSplitPlan(v: unknown, exerciseIds: Set<string>): SplitPlan | u
       if (!isObj(it) || typeof it.exerciseId !== 'string' || !exerciseIds.has(it.exerciseId) || seen.has(it.exerciseId)) return []
       seen.add(it.exerciseId)
       const sets = isNum(it.sets) ? Math.min(MAX_SETS_PER_EX, Math.max(1, Math.round(it.sets))) : MIN_SETS_PER_EX
-      return [{ exerciseId: it.exerciseId, sets }]
+      return [{ exerciseId: it.exerciseId, sets, ...(it.manual === true ? { manual: true } : {}) }]
     })
     const day: SplitDay = { id, kind: raw.kind as SplitDayKind, items }
     if (isNum(raw.weekday) && Number.isInteger(raw.weekday) && raw.weekday >= 0 && raw.weekday <= 6 && !usedWeekdays.has(raw.weekday)) {

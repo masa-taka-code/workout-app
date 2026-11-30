@@ -138,9 +138,21 @@ describe('種目選び', () => {
   })
   it('時間から決まる種目数は 4〜8 の範囲', () => {
     expect(maxItemsForMinutes(60, 120)).toBe(6)
-    expect(maxItemsForMinutes(20, 120)).toBe(4)
+    expect(maxItemsForMinutes(40, 120)).toBe(4) // 合計セット数が足りていれば下限は4
+    expect(maxItemsForMinutes(300, 60)).toBe(8)
     expect(maxItemsForMinutes(300, 60)).toBe(8)
     expect(maxItemsForMinutes(undefined, 120)).toBe(8)
+  })
+  it('時間が短くて合計セット数が足りないときは、種目数の下限を下げる（最低2）', () => {
+    // 20分・休憩120秒 → 合計3セットしか入らない
+    expect(maxItemsForMinutes(20, 120)).toBe(2)
+    // 25分・休憩120秒 → 5セット → 2種目×2セット
+    expect(maxItemsForMinutes(25, 120)).toBe(2)
+    // 30分・休憩120秒 → 7セット → 3種目×2セット
+    expect(maxItemsForMinutes(30, 120)).toBe(3)
+    // 35分・休憩120秒 → 9セット → 4種目
+    expect(maxItemsForMinutes(35, 120)).toBe(4)
+    expect(maxItemsForMinutes(10, 120)).toBe(2)
   })
 })
 
@@ -188,8 +200,10 @@ describe('セット数の割り振り', () => {
     ]
     for (const t of cases) {
       const { r } = alloc(['full', 'full', 'full', 'full'], rich(), t, undefined, undefined, 14)
-      expect(r.shortfalls, JSON.stringify(t)).toEqual([])
-      for (const m of MUSCLES) expect(r.projected[m] ?? 0).toBeGreaterThanOrEqual(t[m] ?? 0)
+      // 不足が残るのは、週の上限（WEEKLY_MAX）に達した筋肉が補助筋として邪魔をしているときだけ（上限を超えて埋めない）
+      if (r.shortfalls.length > 0) expect(MUSCLES.some(m => (r.projected[m] ?? 0) >= WEEKLY_MAX - 1e-9), JSON.stringify(t)).toBe(true)
+      const short = new Set(r.shortfalls.map(x => x.muscle))
+      for (const m of MUSCLES) if (!short.has(m)) expect(r.projected[m] ?? 0).toBeGreaterThanOrEqual(t[m] ?? 0)
     }
   })
   it('週目標20で、週1回しか配らない筋肉がある構成 → 1日10セットまでしか入らず不足として返る', () => {
@@ -272,13 +286,15 @@ describe('回し方（順番）', () => {
     days: [
       { id: 'a', kind: 'upper', weekday: 1, items: [{ exerciseId: 'x', sets: 3 }] },
       { id: 'b', kind: 'lower', weekday: 4, items: [{ exerciseId: 'y', sets: 3 }] },
-      { id: 'c', kind: 'upper', items: [] },
+      { id: 'c', kind: 'upper', items: [{ exerciseId: 'z', sets: 3 }] },
     ],
   })
+  /** x・y・z を登録済みにしたデータ（種目のない日は順番で飛ばすため、登録済みの種目が必要） */
+  const exs = (): Exercise[] => defaultData().exercises.slice(0, 3).map((e, i) => ({ ...e, id: ['x', 'y', 'z'][i] }))
   const sess = (date: string, dayId: string | undefined, done = true): Session => ({
     id: date, date, entries: [{ exerciseId: 'x', splitDayId: dayId, sets: [{ weight: 50, reps: 8, done }] }],
   })
-  const withData = (sessions: Session[], p: SplitPlan | null = plan()): AppData => ({ ...defaultData(), ...(p ? { splitPlan: p } : {}), sessions })
+  const withData = (sessions: Session[], p: SplitPlan | null = plan()): AppData => ({ ...defaultData(), exercises: exs(), ...(p ? { splitPlan: p } : {}), sessions })
 
   it('メニューがなければ undefined、記録がなければ最初の日', () => {
     expect(nextSplitDay(withData([], null), TODAY)).toBeUndefined()
@@ -301,6 +317,24 @@ describe('回し方（順番）', () => {
     expect(nextSplitDay(withData([sess('2026-11-27', 'b')], plan()), TODAY)?.id).toBe('c')
     expect(nextSplitDay(withData([]), TODAY)?.id).toBe('a')
     expect(nextSplitDay(withData([sess('2026-11-27', 'zzz')]), TODAY)?.id).toBe('a')
+  })
+  it('種目が1つもない日は飛ばす（登録されていない種目だけの日も）。全部空なら undefined', () => {
+    const p: SplitPlan = {
+      type: 'upper_lower',
+      days: [
+        { id: 'a', kind: 'upper', items: [{ exerciseId: 'x', sets: 3 }] },
+        { id: 'b', kind: 'lower', items: [] },
+        { id: 'c', kind: 'upper', items: [{ exerciseId: 'gone', sets: 3 }] },
+        { id: 'd', kind: 'lower', items: [{ exerciseId: 'y', sets: 3 }] },
+      ],
+    }
+    expect(nextSplitDay(withData([sess('2026-11-25', 'a')], p), TODAY)?.id).toBe('d')
+    expect(nextSplitDay(withData([sess('2026-11-25', 'd')], p), TODAY)?.id).toBe('a')
+    expect(nextSplitDay(withData([], p), TODAY)?.id).toBe('a')
+    // 空の日の記録があっても（種目を消した場合など）順番は進む
+    expect(nextSplitDay(withData([sess('2026-11-25', 'b')], p), TODAY)?.id).toBe('d')
+    const allEmpty: SplitPlan = { ...p, days: p.days.map(d => ({ ...d, items: [] })) }
+    expect(nextSplitDay(withData([], allEmpty), TODAY)).toBeUndefined()
   })
   it('dayForDate：その曜日の予定の日を返す。予定のない曜日は undefined', () => {
     expect(dayForDate(plan(), '2026-11-30')?.id).toBe('a') // 月曜
@@ -407,5 +441,92 @@ describe('種目数の選び方と pinned（週0セットの筋肉を優先）',
     const data: AppData = { ...defaultData(), exercises: rich() }
     const r = buildSplitPlan(data, CATALOG, TODAY, { type: 'upper_lower', kinds: splitOptions(4)[0].kinds, minutes: 90 })
     if (r.shortfalls.length === 0) expect(suggestLongerMinutes(data, CATALOG, TODAY, { type: 'upper_lower', kinds: splitOptions(4)[0].kinds, minutes: 90 })).toBeUndefined()
+  })
+})
+
+describe('週の上限（WEEKLY_MAX）を超えない', () => {
+  const sets: Array<{ name: string; exercises: () => Exercise[] }> = [
+    { name: '登録がカタログ全部', exercises: rich },
+    { name: '既定の種目', exercises: defaults },
+  ]
+  for (const { name, exercises } of sets) {
+    it(`${name}：すべての分け方 × 重点（なし・1つずつ）× 45/60/75/90分で over が空`, () => {
+      const data = { ...defaultData(), exercises: exercises() }
+      for (const o of ALL_OPTIONS) {
+        for (const minutes of [45, 60, 75, 90]) {
+          for (const focus of [undefined, ...MUSCLES.map(m => [m])]) {
+            const r = buildSplitPlan(data, CATALOG, TODAY, { type: o.type, kinds: o.kinds, minutes, focus })
+            expect(r.over, `${o.n}回 ${o.type} ${minutes}分 重点${focus?.[0] ?? 'なし'}`).toEqual([])
+            for (const m of MUSCLES) expect(r.projected[m] ?? 0).toBeLessThanOrEqual(WEEKLY_MAX + 1e-9)
+          }
+        }
+      }
+    })
+  }
+  it('週5回・全身・重点 背中：背中は上限20以下（以前は25になった）', () => {
+    const data = { ...defaultData(), exercises: rich() }
+    const r = buildSplitPlan(data, CATALOG, TODAY, { type: 'full', kinds: ['full', 'full', 'full', 'full', 'full'], focus: ['背中'], minutes: 90 })
+    expect(r.projected['背中'] ?? 0).toBeLessThanOrEqual(WEEKLY_MAX)
+    expect(r.over).toEqual([])
+  })
+  it('allocateSets：最初の2セットを置く時点で上限を超える種目は置かない', () => {
+    const ex = (id: string): Exercise => ({ id, name: id, primary: ['胸'], secondary: [], equipment: 'barbell', tool: 'barbell' } as unknown as Exercise)
+    const list = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k'].map(ex) // 11種目 × 2セット = 22 > 20
+    const a = allocateSets([{ kind: 'push', exerciseIds: list.map(e => e.id) }], list, {}, { restSeconds: 120 })
+    expect(a.over).toEqual([])
+    expect(a.items[0].length).toBe(10)
+    expect(a.projected['胸']).toBe(20)
+  })
+})
+
+describe('手で変えたセット数（manual）は組み直しで保つ', () => {
+  const data0 = () => ({ ...defaultData(), exercises: rich() })
+  const build = () => {
+    const data = data0()
+    const plan = buildSplitPlan(data, CATALOG, '2026-11-23', { type: 'full', kinds: ['full', 'full', 'full'] }).plan
+    return { data: { ...data, splitPlan: plan }, plan }
+  }
+  it('manual の項目は値を保ち、ほかの項目だけが組み直される', () => {
+    const { data, plan } = build()
+    const target = plan.days[0].items[0]
+    const forced = { ...plan, days: plan.days.map((d, i) => (i === 0 ? { ...d, items: d.items.map((it, j) => (j === 0 ? { ...it, sets: 1, manual: true } : it)) } : d)) }
+    const next = reallocate(forced, { ...data, weeklyTargets: Object.fromEntries(MUSCLES.map(m => [m, 14])) }, TODAY)
+    const got = next.days[0].items.find(i => i.exerciseId === target.exerciseId)
+    expect(got).toEqual({ exerciseId: target.exerciseId, sets: 1, manual: true })
+    // manual でない項目に manual は付かない
+    expect(next.days.flatMap(d => d.items).filter(i => i.manual)).toHaveLength(1)
+  })
+  it('manual でも週の上限を超えるときだけ減らす', () => {
+    const ex = (id: string): Exercise => ({ id, name: id, primary: ['胸'], secondary: [], equipment: 'barbell', tool: 'barbell' } as unknown as Exercise)
+    const list = ['a', 'b', 'c', 'd'].map(ex)
+    const plan: SplitPlan = {
+      type: 'full', allocatedWeek: '2026-11-23',
+      days: [{ id: 'd1', kind: 'push', items: list.map(e => ({ exerciseId: e.id, sets: 5, manual: true })) }],
+    }
+    const next = reallocate(plan, { ...defaultData(), exercises: list }, TODAY)
+    const total = next.days[0].items.reduce((a, i) => a + i.sets, 0)
+    expect(total).toBeLessThanOrEqual(WEEKLY_MAX)
+    // 5+5+5+5=20 は上限ちょうどなので、減らさない
+    expect(next.days[0].items.map(i => i.sets)).toEqual([5, 5, 5, 5])
+    // 上限に収まらない手の値（5×5=25）は、収まるまで1セットずつ減らす
+    const five: SplitPlan = { ...plan, days: [{ ...plan.days[0], items: [...plan.days[0].items, { exerciseId: 'e', sets: 5, manual: true }] }] }
+    const next5 = reallocate(five, { ...defaultData(), exercises: [...list, ex('e')] }, TODAY)
+    expect(next5.days[0].items.reduce((a, i) => a + i.sets, 0)).toBeLessThanOrEqual(WEEKLY_MAX)
+    expect(next5.days[0].items.every(i => i.manual && i.sets >= 1)).toBe(true)
+  })
+  it('手で外した種目は組み直しで戻らない（種目は変えない）', () => {
+    const { data, plan } = build()
+    const dropped = plan.days[0].items[0].exerciseId
+    const without = { ...plan, days: plan.days.map((d, i) => (i === 0 ? { ...d, items: d.items.slice(1) } : d)) }
+    const next = reallocate(without, data, TODAY)
+    expect(next.days[0].items.some(i => i.exerciseId === dropped)).toBe(false)
+  })
+})
+
+describe('時間の上限', () => {
+  it('短い時間でも、見込みの時間が上限を大きく超えない（種目数の下限を下げる）', () => {
+    const data = { ...defaultData(), restSeconds: 180, exercises: rich() }
+    const r = buildSplitPlan(data, CATALOG, TODAY, { type: 'full', kinds: ['full', 'full'], minutes: 30 })
+    for (const m of r.dayMinutes) expect(m).toBeLessThanOrEqual(30)
   })
 })

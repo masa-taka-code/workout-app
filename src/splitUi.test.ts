@@ -3,10 +3,11 @@ import { CATALOG, catalogToExercise } from './catalog'
 import { buildSplitPlan, projectedVolume, splitOptions } from './split'
 import {
   applyEdits, confirmPlan, dayLabel, editKey, isTodayBlank, planEntriesForDay, planHasExercise, planVerdict, plannedDayFor,
-  removeExerciseFromPlans, sessionHasDone, shortfallsOf, suggestForMuscle, swapTodayPlanDay, swapWithPrevious, undoConfirm,
+  canRestoreToday, removeExerciseFromPlans, sessionHasDone, shortfallsOf, skipTodayPlan, suggestForMuscle, swapTodayPlanDay, swapWithPrevious, undoConfirm,
 } from './splitUi'
 import { defaultData } from './storage'
 import type { AppData, Exercise, Session, SplitPlan } from './types'
+import { MUSCLES } from './types'
 
 const TODAY = '2026-11-30'
 const rich = (): Exercise[] => CATALOG.map((c, i) => ({ id: `c${i}`, ...catalogToExercise(c) }))
@@ -73,8 +74,8 @@ describe('確定と取り消し', () => {
     expect(r.mode).toBe('none')
     expect(r.data.splitPlan).toBe(next)
     expect(r.data.previousSplitPlan).toBe(plan)
-    expect(undoConfirm(r.data, r.snapshot, TODAY).splitPlan).toBe(plan)
-    expect(undoConfirm(r.data, r.snapshot, TODAY).previousSplitPlan).toBeUndefined()
+    expect(undoConfirm(r.data, r.snapshot).splitPlan).toBe(plan)
+    expect(undoConfirm(r.data, r.snapshot).previousSplitPlan).toBeUndefined()
   })
   it('完了セットがある今日の記録と過去の記録は変えない（kept）', () => {
     const { data, plan } = mk()
@@ -95,7 +96,7 @@ describe('確定と取り消し', () => {
     expect(r.data.sessions[1].entries).toEqual([manual])
     expect(r.data.sessions[1].condition).toBe('good')
     // 取り消すと入れ替え前の今日の記録に戻る
-    const back = undoConfirm(r.data, r.snapshot, TODAY)
+    const back = undoConfirm(r.data, r.snapshot)
     expect(back.sessions.find(s => s.date === TODAY)).toBe(today)
   })
   it('入れ替えて空になった今日の記録は残さない', () => {
@@ -109,7 +110,7 @@ describe('確定と取り消し', () => {
     const d = { ...data, schedule: { days: [2], time: '07:00' } }
     const r = confirmPlan(d, plan, TODAY, [5, 1, 3])
     expect(r.data.schedule).toEqual({ days: [1, 3, 5], time: '07:00' })
-    expect(undoConfirm(r.data, r.snapshot, TODAY).schedule).toEqual({ days: [2], time: '07:00' })
+    expect(undoConfirm(r.data, r.snapshot).schedule).toEqual({ days: [2], time: '07:00' })
   })
   it('1つ前のメニューと入れ替える。もう一度で元に戻る。1つ前がなければ何もしない', () => {
     const { data, plan } = mk()
@@ -185,5 +186,88 @@ describe('足りない筋肉への提案', () => {
     expect(got && calf.includes(got.name)).toBe(true)
     expect(owned.some(e => e.name === got?.name)).toBe(false)
     expect(suggestForMuscle('ふくらはぎ', rich(), CATALOG)).toBeUndefined()
+  })
+})
+
+describe('種目のない日は飛ばす', () => {
+  it('順番の次が空の日なら、その次の日を予定にする。全部空なら予定なし', () => {
+    const { data, plan } = mk()
+    const emptied: SplitPlan = { ...plan, days: plan.days.map((d, i) => (i === 1 ? { ...d, items: [] } : d)) }
+    const d = { ...data, splitPlan: emptied, sessions: [sess('2026-11-28', [doneEntry('c0', plan.days[0].id)])] }
+    expect(plannedDayFor(d, undefined, TODAY)?.id).toBe(plan.days[2].id)
+    const none: SplitPlan = { ...plan, days: plan.days.map(x => ({ ...x, items: [] })) }
+    expect(plannedDayFor({ ...data, splitPlan: none }, undefined, TODAY)).toBeUndefined()
+  })
+  it('今日はメニューを使わない印（noPlan）があれば予定を出さない', () => {
+    const { data } = mk()
+    expect(plannedDayFor(data, sess(TODAY, [], { noPlan: true }), TODAY)).toBeUndefined()
+  })
+})
+
+describe('メニューを使わずに記録', () => {
+  it('始めた記録（完了セットなし）からメニュー由来の種目だけ外し、noPlan を付ける。手で足した種目・調子は残す', () => {
+    const { data, plan } = mk()
+    const manual = { exerciseId: 'c2', sets: [{ weight: 0, reps: 8, done: false }] }
+    const planned = { exerciseId: 'c0', splitDayId: plan.days[0].id, sets: [{ weight: 0, reps: 8, done: false }] }
+    const cur = sess(TODAY, [planned, manual], { condition: 'good' })
+    const out = skipTodayPlan({ ...data, sessions: [cur] }, TODAY)
+    expect(out.sessions[0].entries).toEqual([manual])
+    expect(out.sessions[0].noPlan).toBe(true)
+    expect(out.sessions[0].condition).toBe('good')
+    // 保存したあと（再読み込み相当）でも、今日の予定は出ない
+    expect(plannedDayFor(out, out.sessions[0], TODAY)).toBeUndefined()
+  })
+  it('完了セットがある・今日の記録がないときは何も変えない', () => {
+    const { data, plan } = mk()
+    const done = { ...data, sessions: [sess(TODAY, [doneEntry('c0', plan.days[0].id)])] }
+    expect(skipTodayPlan(done, TODAY)).toBe(done)
+    expect(skipTodayPlan(data, TODAY)).toBe(data)
+  })
+})
+
+describe('取り消しの日付と今日の記録', () => {
+  const setup = () => {
+    const { data, plan } = mk()
+    const planned = { exerciseId: 'c0', splitDayId: plan.days[0].id, sets: [{ weight: 0, reps: 8, done: false }] }
+    const today = sess(TODAY, [planned])
+    const r = confirmPlan({ ...data, sessions: [today] }, { ...plan, minutes: 90 }, TODAY)
+    return { r, today, plan }
+  }
+  it('スナップショットに確定した日を持ち、日付が変わっても確定時の今日の記録を戻す', () => {
+    const { r, today } = setup()
+    expect(r.snapshot.today).toBe(TODAY)
+    expect(canRestoreToday(r.data, r.snapshot)).toBe(true)
+    const back = undoConfirm(r.data, r.snapshot)
+    expect(back.sessions.find(s => s.date === TODAY)).toBe(today)
+  })
+  it('取り消すまでに今日の記録に完了セットができていたら、記録は戻さずメニューだけ戻す', () => {
+    const { r, plan } = setup()
+    const done = sess(TODAY, [doneEntry('c3', plan.days[0].id)])
+    const now = { ...r.data, sessions: [done] }
+    expect(canRestoreToday(now, r.snapshot)).toBe(false)
+    const back = undoConfirm(now, r.snapshot)
+    expect(back.sessions).toEqual([done])
+    expect(back.splitPlan).toBe(plan)
+  })
+})
+
+describe('手で変えた項目の印と判定の3段階', () => {
+  it('applyEdits：数値で変えた項目に manual が付き、変えていない項目には付かない', () => {
+    const { plan } = mk()
+    const it0 = plan.days[0].items[0]
+    const out = applyEdits(plan, { [editKey(plan.days[0].id, it0.exerciseId)]: 4 })
+    expect(out.days[0].items[0]).toEqual({ ...it0, sets: 4, manual: true })
+    expect(out.days[0].items[1].manual).toBeUndefined()
+  })
+  it('planVerdict：範囲内・あと少し（目標の70%以上）・不足（70%未満）・上限超えに分ける', () => {
+    const targets = Object.fromEntries(MUSCLES.map(m => [m, 10])) as AppData['weeklyTargets']
+    const vol = { 胸: 10, 背中: 8, 肩前部: 7, 肩側部: 6.9, 肩後部: 21 }
+    const v = planVerdict(vol, targets)
+    expect(v.near).toEqual(['背中', '肩前部'])
+    expect(v.low).toContain('肩側部')
+    expect(v.low).not.toContain('背中')
+    expect(v.over).toEqual(['肩後部'])
+    expect(v.inRange).toBe(1)
+    expect(v.inRange + v.near.length + v.low.length + v.over.length).toBe(v.total)
   })
 })

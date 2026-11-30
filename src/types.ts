@@ -116,6 +116,8 @@ export interface Session {
   bodyWeight?: number
   condition?: Condition
   note?: string
+  /** 今日はメニューを使わない印（「メニューを使わずに記録」を押したとき）。再読み込みしてもメニューの予定を出さない */
+  noPlan?: boolean
 }
 
 /** 分割法の日の種類 */
@@ -130,6 +132,8 @@ export interface SplitItem {
   exerciseId: string
   /** この日のこの種目のセット数（週の初めに組み直す） */
   sets: number
+  /** 下見で手で変えたセット数。true なら週の初めの組み直しで上書きしない（週の上限を超えるときだけ減らす） */
+  manual?: boolean
 }
 
 export interface SplitDay {

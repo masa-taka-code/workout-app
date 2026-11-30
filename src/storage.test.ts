@@ -310,3 +310,23 @@ describe('normalizeData（分割法のメニュー）', () => {
     expect(es.every(e => !('splitDayId' in e) || typeof e.splitDayId === 'string')).toBe(true)
   })
 })
+
+describe('normalizeData（メニューの手動印・今日はメニューを使わない印）', () => {
+  const plan = (item: Record<string, unknown>) => ({
+    type: 'full', days: [{ id: 'a', kind: 'full', items: [{ exerciseId: 'x', sets: 3, ...item }] }],
+  })
+  const withEx = (extra: Record<string, unknown>) => ({ ...base(), exercises: [{ id: 'x', name: 'テスト' }], ...extra })
+
+  it('manual は true のときだけ残す', () => {
+    expect(normalizeData(withEx({ splitPlan: plan({ manual: true }) }))?.splitPlan?.days[0].items[0]).toEqual({ exerciseId: 'x', sets: 3, manual: true })
+    for (const m of [false, 'yes', 1, null]) {
+      expect(normalizeData(withEx({ splitPlan: plan({ manual: m }) }))?.splitPlan?.days[0].items[0]).toEqual({ exerciseId: 'x', sets: 3 })
+    }
+  })
+  it('session.noPlan は true のときだけ残す', () => {
+    const s = (noPlan: unknown) => normalizeData({ ...base(), sessions: [{ id: 'a', date: '2026-11-20', entries: [], noPlan }] })?.sessions[0]
+    expect(s(true)?.noPlan).toBe(true)
+    expect(s(false)).not.toHaveProperty('noPlan')
+    expect(s('x')).not.toHaveProperty('noPlan')
+  })
+})

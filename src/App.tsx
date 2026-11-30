@@ -16,7 +16,7 @@ import TabIcon from './components/TabIcon'
 import UndoToast from './components/UndoToast'
 import SplitPlanner from './components/SplitPlanner'
 import type { ConfirmedInfo } from './components/SplitPlanner'
-import { undoConfirm } from './splitUi'
+import { canRestoreToday, undoConfirm } from './splitUi'
 
 const TABS = [
   { id: 'today', label: '記録', Screen: Today },
@@ -36,6 +36,21 @@ function loadTab(): Tab {
   } catch {
     return 'today'
   }
+}
+
+/** 取り消しのない短い知らせ（4秒で消える。UndoToast と同じ位置・見た目） */
+function Notice({ message, onExpire }: { message: string; onExpire: () => void }) {
+  useEffect(() => {
+    const t = setTimeout(onExpire, 4000)
+    return () => clearTimeout(t)
+    // onExpire は毎回作り直されるので、message が変わったときだけ数え直す
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [message])
+  return (
+    <div className="undo-toast undo-toast-above" role="status" style={{ padding: '12px 16px' }}>
+      <span className="undo-text">{message}</span>
+    </div>
+  )
 }
 
 export default function App() {
@@ -80,6 +95,15 @@ export default function App() {
   // 週のメニュー作りの画面と、確定したあと5秒だけ出す取り消し
   const [splitSheet, setSplitSheet] = useState<'view' | 'new' | null>(null)
   const [splitUndo, setSplitUndo] = useState<ConfirmedInfo | null>(null)
+  // 取り消したとき、今日の記録は戻さずメニューだけ戻した場合の短い知らせ
+  const [splitNotice, setSplitNotice] = useState<string | null>(null)
+  // 今日の完了セット数。増減したら、メニュー確定のトーストは閉じる（セット完了のトーストと重ねない。完了のほうを優先）
+  const todayDone = (data.sessions.find(s => s.date === localToday())?.entries ?? []).reduce((a, e) => a + e.sets.filter(x => x.done).length, 0)
+  const [seenDone, setSeenDone] = useState(todayDone)
+  if (seenDone !== todayDone) {
+    setSeenDone(todayDone)
+    if (splitUndo) setSplitUndo(null)
+  }
 
   // 同じタブで落ちた場合も作り直せるように、戻すたびに番号を変えて ErrorBoundary を新しくする
   const [resetCount, setResetCount] = useState(0)
@@ -123,12 +147,15 @@ export default function App() {
           message={splitUndo.message}
           onUndo={() => {
             const snap = splitUndo.snapshot
-            setData(prev => undoConfirm(prev, snap, localToday()))
+            // 完了セットができていたら今日の記録は戻らない。その場合だけ知らせる
+            if (snap.restoreToday && !canRestoreToday(data, snap)) setSplitNotice('メニューだけ元に戻しました')
+            setData(prev => undoConfirm(prev, snap))
             setSplitUndo(null)
           }}
           onExpire={() => setSplitUndo(null)}
         />
       )}
+      {splitNotice && !splitUndo && <Notice message={splitNotice} onExpire={() => setSplitNotice(null)} />}
       <nav className="tabbar" aria-label="メニュー">
         {TABS.map(t => (
           <button key={t.id} aria-current={tab === t.id ? 'page' : undefined} onClick={() => select(t.id)}>

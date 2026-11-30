@@ -16,7 +16,8 @@
 
 .sp-counts { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
 .sp-count { min-height: 56px; padding: 0; font-size: var(--fs-num-m); font-weight: 700; font-variant-numeric: tabular-nums; }
-.sp-count::before { content: none; }
+.btn.sp-count[aria-pressed='true']::before { content: '✓'; font-size: var(--fs-sub); margin-right: 2px; }
+.sp-count { white-space: nowrap; }
 .sp-unit { font-size: var(--fs-sub); font-weight: 600; }
 .sp-days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
 .sp-days .btn { padding: 0; min-height: 48px; }
@@ -67,3 +68,8 @@
 @media (prefers-color-scheme: dark) { .sp-foot { border-top-color: var(--control-border); } }
 .sp-go { display: block; width: 100%; max-width: 616px; margin: 0 auto; height: 56px; font-size: var(--fs-label); font-weight: 700; }
 .sp-short .btn { height: auto; padding: 8px 12px; text-align: left; }
+
+.sp-vtotal { font-weight: 400; color: var(--muted); font-size: var(--fs-sub); }
+.sp-warn-line { padding: 0 12px 8px; color: var(--warn-text); }
+.sp-empty-warn { max-width: 616px; margin: 0 auto 8px; font-size: var(--fs-note); color: var(--warn-text); }
+.sp-tier { white-space: nowrap; }

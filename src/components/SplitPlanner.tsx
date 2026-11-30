@@ -6,7 +6,7 @@ import type { CatalogItem } from '../catalog'
 import { weeklyTarget } from '../logic'
 import { uid } from '../storage'
 import {
-  DEFAULT_WEEKDAYS, MAX_SETS_PER_EX, SESSION_MINUTES_DEFAULT, SPLIT_DAY_LABELS, buildSplitPlan, estimateMinutes, projectedVolume, splitOptions, suggestLongerMinutes,
+  DEFAULT_WEEKDAYS, MAX_SETS_PER_EX, SPLIT_DAY_LABELS, buildSplitPlan, defaultMinutesFor, estimateMinutes, projectedVolume, splitOptions, suggestLongerMinutes,
 } from '../split'
 import { applyEdits, confirmPlan, dayLabel, editKey, planVerdict, shortfallsOf, suggestForMuscle } from '../splitUi'
 import type { PlanEdits, PlanSnapshot } from '../splitUi'
@@ -56,7 +56,9 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
   })
   const [weekdays, setWeekdays] = useState<number[]>(() => defaultWeekdays(initialN))
   const [touched, setTouched] = useState(false)
-  const [minutes, setMinutes] = useState(current?.minutes ?? SESSION_MINUTES_DEFAULT)
+  // 1回の時間：選ぶまでは週の回数に合わせた既定（週2〜3回は75分、4回以上は60分）。選んだら以後はそれを使う
+  const [minutes, setMinutes] = useState(current?.minutes ?? defaultMinutesFor(initialN))
+  const [minutesTouched, setMinutesTouched] = useState(current?.minutes !== undefined)
   const [focus, setFocus] = useState<Muscle[]>(current?.focus ?? [])
   // 今のメニューをそのまま見ている間は true（条件を変えたら組み直す）
   const [useCurrent, setUseCurrent] = useState(mode === 'view' && !!current)
@@ -93,6 +95,9 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
   const missing = useCurrent ? [] : (built?.missing ?? [])
   const byId = new Map(data.exercises.map(e => [e.id, e]))
 
+  const candidateFor = (muscle: Muscle) =>
+    missing.find(m => m.muscle === muscle && m.candidates.length > 0)?.candidates[0] ?? suggestForMuscle(muscle, data.exercises, CATALOG)
+
   const changed = () => {
     setUseCurrent(false)
     setEdits({})
@@ -102,6 +107,7 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
     setN(c)
     setOptKey('auto')
     if (!touched) setWeekdays(defaultWeekdays(c))
+    if (!minutesTouched) setMinutes(defaultMinutesFor(c))
     changed()
   }
   const toggleDay = (d: number) => {
@@ -143,6 +149,12 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
     onClose()
   }
 
+  // 種目が1つもない日（確定はできるが、その日は順番で飛ばされる）
+  const emptyDays = plan
+    ? plan.days.flatMap((d, i) => (d.items.some(it => byId.has(it.exerciseId)) ? [] : [`${i + 1}日目（${SPLIT_DAY_LABELS[d.kind]}）`]))
+    : []
+  const limitMinutes = plan?.minutes ?? minutes
+
   const dayCountMsg =
     weekdays.length === n ? `${n}日を選びました ✓` : weekdays.length < n ? `あと${n - weekdays.length}日選ぶと曜日も割り当てます（選んだ ${weekdays.length}日）` : `${n}日までです。あと${weekdays.length - n}日外すと曜日も割り当てます`
 
@@ -159,7 +171,7 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
           <div className="sp-counts" role="group" aria-label="週の回数">
             {COUNTS.map(c => (
               <button key={c} type="button" className="btn sp-count" aria-pressed={n === c} onClick={() => changeCount(c)}>
-                {c}<span className="sp-unit">{n === c ? '✓' : ''}回</span>
+                {c}<span className="sp-unit">回</span>
               </button>
             ))}
           </div>
@@ -198,7 +210,7 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
           <h2 className="sp-q">1回の時間</h2>
           <div className="seg" role="group" aria-label="1回の時間">
             {MINUTES.map(m => (
-              <button key={m} type="button" className="btn sp-min" aria-pressed={minutes === m} onClick={() => { setMinutes(m); changed() }}>{m}分</button>
+              <button key={m} type="button" className="btn sp-min" aria-pressed={minutes === m} onClick={() => { setMinutes(m); setMinutesTouched(true); changed() }}>{m}分</button>
             ))}
           </div>
         </section>
@@ -226,11 +238,21 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
               </span>
               <div>
                 <p className="sp-vtext">
-                  {verdict.inRange === verdict.total
-                    ? `${verdict.total}の筋肉がすべて目標の範囲内`
-                    : `${verdict.total}の筋肉のうち${verdict.inRange}が目標の範囲内`}
+                  <span className="sp-tier"><span aria-hidden="true">◎ </span>範囲内 {verdict.inRange}</span>
+                  <span aria-hidden="true">・</span>
+                  <span className="sp-tier"><span aria-hidden="true">○ </span>あと少し {verdict.near.length}</span>
+                  <span aria-hidden="true">・</span>
+                  <span className="sp-tier"><span aria-hidden="true">△ </span>不足 {verdict.low.length}</span>
+                  {verdict.over.length > 0 && (
+                    <>
+                      <span aria-hidden="true">・</span>
+                      <span className="sp-tier"><span aria-hidden="true">▲ </span>上限超え {verdict.over.length}</span>
+                    </>
+                  )}
+                  <span className="sp-vtotal sp-tier">（{verdict.total}の筋肉）</span>
                 </p>
-                {verdict.short.length > 0 && <p className="muted">少ない：{verdict.short.join('・')}</p>}
+                {verdict.low.length > 0 && <p className="muted">不足：{verdict.low.join('・')}</p>}
+                {verdict.near.length > 0 && <p className="muted">あと少し：{verdict.near.join('・')}</p>}
                 {verdict.over.length > 0 && <p className="muted">多い：{verdict.over.join('・')}</p>}
               </div>
             </div>
@@ -249,6 +271,9 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
                     </h3>
                     <span className="muted sp-daysum">{day.items.length}種目・{sets}セット・約{estimateMinutes(day.items, data.restSeconds)}分</span>
                   </div>
+                  {estimateMinutes(day.items, data.restSeconds) > limitMinutes && (
+                    <p className="sp-note sp-warn-line">見込み {estimateMinutes(day.items, data.restSeconds)}分（上限 {limitMinutes}分を超えます）</p>
+                  )}
                   {day.items.map(it => {
                     const ex = byId.get(it.exerciseId)
                     if (!ex) return null
@@ -268,6 +293,7 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
                               <span className="sp-stepval">{it.sets}<span className="sp-unit"> セット</span></span>
                               <button type="button" className="btn" aria-label={`${ex.name}のセットを増やす`} disabled={it.sets >= MAX_SETS_PER_EX} onClick={() => setSets(day.id, it.exerciseId, it.sets + 1)}>＋</button>
                             </div>
+                            <p className="muted">手で変えたセット数は毎週そのまま使います</p>
                             <p className="muted">
                               {ex.primary.slice(0, 2).map(m => `${m} 週${num(volume[m] ?? 0)}セット（目標${weeklyTarget(data.weeklyTargets, m)}）`).join('／')}
                             </p>
@@ -296,7 +322,7 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
                 <h3 className="card-title">足りない筋肉</h3>
                 <ul className="sp-short">
                   {shortfalls.map(s => {
-                    const cand = missing.find(m => m.muscle === s.muscle && m.candidates.length > 0)?.candidates[0] ?? suggestForMuscle(s.muscle, data.exercises, CATALOG)
+                    const cand = candidateFor(s.muscle)
                     return (
                       <li key={s.muscle}>
                         <p><span aria-hidden="true">△ </span>{s.muscle}：週{num(s.projected)}セット（目標{s.target}）</p>
@@ -307,8 +333,11 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
                     )
                   })}
                 </ul>
+                {shortfalls.some(s => candidateFor(s.muscle)) && (
+                  <p className="sp-note">時間の上限があるため、他の種目のセットが減ることがあります。</p>
+                )}
                 {!useCurrent && longer && (
-                  <button type="button" className="btn" onClick={() => { setMinutes(longer.minutes); changed() }}>
+                  <button type="button" className="btn" onClick={() => { setMinutes(longer.minutes); setMinutesTouched(true); changed() }}>
                     1回の時間を{longer.minutes}分にすると、{longer.fixed.join('・')}が入ります
                   </button>
                 )}
@@ -320,6 +349,11 @@ export default function SplitPlanner({ data, setData, today, mode, onClose, onCo
       </div>
 
       <footer className="sp-foot">
+        {emptyDays.length > 0 && (
+          <p className="sp-empty-warn" role="status">
+            {emptyDays.map(d => `${d}に種目がありません。`).join('')}種目を追加するか、回数・分け方を変えてください。このまま確定すると、種目のない日は順番で飛ばされます。
+          </p>
+        )}
         <button type="button" className="btn btn-primary sp-go" disabled={!plan} onClick={confirm}>
           {unchanged ? '閉じる' : current ? 'このメニューに変える' : 'このメニューで始める'}
         </button>
