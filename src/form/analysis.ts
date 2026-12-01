@@ -5,6 +5,7 @@
  */
 import { adviceFor, SAFETY_CODES } from './advice'
 import { inferCauses } from './causes'
+import { DEFAULT_TUNING, resolveTuning } from './tuning'
 import { BASELINE_INCOMPAT_NOTE, baselineCompat, conditionsOf, marginOf, toEngineBaseline } from './baseline'
 import type {
   BaselineMetric, Confidence, EmphasisShare, EmphasisTarget, FaultFinding, FormContext, FormExerciseKey, FormReport,
@@ -12,12 +13,12 @@ import type {
 } from './types'
 
 /** 信頼度がこれ未満のレップは、減点・原因判定・効き具合の計算に使わない */
-const MIN_CONFIDENCE = 0.6
+const MIN_CONFIDENCE = DEFAULT_TUNING.MIN_CONFIDENCE
 /**
  * 設計値・暫定：推定のコマ（見えなかった関節を補間・代用したコマ）の割合がこれ以上のレップでは、安全に関わる崩れ（SAFETY_CODES）を出さない。
  * 推定した値だけを根拠に、ケガに関わる注意を断定しない（仕様 3.7）。論文の値ではない
  */
-export const SAFETY_MAX_ESTIMATED = 0.2
+export const SAFETY_MAX_ESTIMATED = DEFAULT_TUNING.SAFETY_MAX_ESTIMATED
 /** 設計値・暫定：推定のコマの割合がこれ以上のレップを、画面の注記（補った回）に出す */
 export const ESTIMATE_NOTE_MIN = 0.05
 
@@ -181,8 +182,8 @@ const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length
 const round2 = (v: number) => Math.round(v * 100) / 100
 
 /** 信頼度が足りるレップか。metrics が無い古い形式は、v1 の結果をそのまま使う */
-function isUsable(r: RepResult): boolean {
-  return r.metrics === undefined || (r.metrics.confidence >= MIN_CONFIDENCE && r.metrics.placementOk !== false)
+function isUsable(r: RepResult, minConfidence = MIN_CONFIDENCE): boolean {
+  return r.metrics === undefined || (r.metrics.confidence >= minConfidence && r.metrics.placementOk !== false)
 }
 
 /** 1レップの到達度 D（0〜1）。出せなければ undefined */
@@ -275,7 +276,7 @@ function detectFaults(r: RepResult, ctx: FormContext, personal?: PersonalBaselin
   const capFor = (code: string): Confidence | undefined => (below(code) ? 'low' : BASELINE_DEPTH_CODES.includes(code) ? 'mid' : undefined)
   // 推定の多いレップ（見えなかった関節を補った割合が大きい）では、安全に関わる崩れを出さない。
   // 最下点が推定のレップでは、浅さ・伸びきりの崩れの確信度を low にする（深さを断定できないため）
-  const estimatedHeavy = (m?.estimatedRatio ?? 0) >= SAFETY_MAX_ESTIMATED
+  const estimatedHeavy = (m?.estimatedRatio ?? 0) >= resolveTuning(ctx.tuning).SAFETY_MAX_ESTIMATED
   const add = (code: string, magnitude = 0, cap?: Confidence) => {
     if (!allowEstimatedSafety && estimatedHeavy && SAFETY_CODES.includes(code)) return
     const c = m?.bottomEstimated && BASELINE_DEPTH_CODES.includes(code) ? 'low' : cap
@@ -595,7 +596,7 @@ function estimateNotes(reps: RepResult[], usable: RepResult[], ctx: FormContext,
   // 推定が多くて判定しなかった、安全に関わる崩れ
   const hidden = new Map<string, number[]>()
   for (const r of usable) {
-    if ((r.metrics?.estimatedRatio ?? 0) < SAFETY_MAX_ESTIMATED) continue
+    if ((r.metrics?.estimatedRatio ?? 0) < resolveTuning(ctx.tuning).SAFETY_MAX_ESTIMATED) continue
     const shown = new Set(detectFaults(r, ctx, personal).map(f => f.code))
     for (const f of detectFaults(r, ctx, personal, true)) {
       if (SAFETY_CODES.includes(f.code) && !shown.has(f.code)) hidden.set(f.code, [...(hidden.get(f.code) ?? []), r.index])
@@ -639,7 +640,7 @@ export function analyzeSet(reps: RepResult[], inCtx: FormContext): FormReport {
   // 基準の種目キーが今の種目と違うときは使わない（別の種目の基準で判定しない）
   const rawCtx: FormContext = inCtx.personal && inCtx.personal.key !== inCtx.key ? { ...inCtx, personal: undefined } : inCtx
   const measured = reps.filter(r => r.metrics)
-  const usable = reps.filter(isUsable)
+  const usable = reps.filter(r => isUsable(r, resolveTuning(inCtx.tuning).MIN_CONFIDENCE))
   // 自分の基準は、撮影条件が今のセットと合うときだけ使う。合わなければ一般のしきい値で判定し、注記を出す
   const compat = rawCtx.personal ? baselineCompat(rawCtx.personal, conditionsOf(usable, rawCtx.standing)) : undefined
   const personal = rawCtx.personal && compat?.ok ? rawCtx.personal : undefined

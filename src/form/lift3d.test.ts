@@ -91,7 +91,7 @@ function run(c: Cond, sets = 10) {
       b.push(Math.hypot(p[LM.leftKnee].x - p[LM.leftAnkle].x, p[LM.leftKnee].y - p[LM.leftAnkle].y))
     }
     const k = c.lenScale ?? 1
-    const tr = new RepTracker('squat')
+    const tr = new RepTracker('squat', undefined, { BOTTOM_FIT_MS: 0 })
     tr.setRefLengths(median(a) * k, median(b) * k)
     tr.setLift3d(c.lift3d ?? true)
     for (const f of sc.frames) tr.push(f.pose ? toAspectCorrected(f.pose, sc.aspect) : undefined, f.t, f.world)
@@ -168,7 +168,7 @@ describe('3D 角度の採用の基準（仕様 4.4 の 3回目）', () => {
 
   it('オフ（既定）なら計算しない：angle3dBottom は付かない', () => {
     const sc = makeScene({ exercise: 'squat', reps: REPS, camera: { yawDeg: 30 }, seed: 1 })
-    const tr = new RepTracker('squat')
+    const tr = new RepTracker('squat', undefined, { BOTTOM_FIT_MS: 0 })
     tr.setRefLengths(0.2, 0.2)
     for (const f of sc.frames) tr.push(f.pose ? toAspectCorrected(f.pose, sc.aspect) : undefined, f.t, f.world)
     const out = tr.flush()
@@ -178,7 +178,7 @@ describe('3D 角度の採用の基準（仕様 4.4 の 3回目）', () => {
 
   it('立位の骨の長さが無ければ 3D は出さない（オンでも）', () => {
     const sc = makeScene({ exercise: 'squat', reps: REPS, camera: { yawDeg: 30 }, seed: 1 })
-    const tr = new RepTracker('squat')
+    const tr = new RepTracker('squat', undefined, { BOTTOM_FIT_MS: 0 })
     tr.setLift3d(true)
     for (const f of sc.frames) tr.push(f.pose ? toAspectCorrected(f.pose, sc.aspect) : undefined, f.t, f.world)
     for (const r of tr.flush()) expect(r.metrics?.angle3dBottom).toBeUndefined()

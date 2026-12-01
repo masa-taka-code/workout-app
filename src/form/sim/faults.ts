@@ -76,7 +76,14 @@ export interface FaultItem {
 
 export interface FaultPlan {
   items: FaultItem[]
+  /** 安全に関わる崩れを意図して入れた（サンプルを増やすための追加）セットか。入れなかったセットは自然な分布（g1 と同じ作り方） */
+  boosted?: boolean
 }
+
+/** g2：安全に関わる崩れ（hip-rise・lean-back・knee-valgus）のサンプルを増やすために、そのセットに強制で入れる確率（設計値・暫定） */
+export const SAFETY_BOOST_P = 0.6
+/** 正面でしか判定しない安全の崩れ（knee-valgus）は、正面のセルが 1 つしかないので強めに入れる */
+export const SAFETY_BOOST_P_FRONT = 0.9
 
 /** 目標値を、段階（軽い・境目・はっきり）に合わせて引く */
 function drawTarget(r: Rng, def: FaultDef, cls: FaultLevel): number {
@@ -88,17 +95,26 @@ function drawTarget(r: Rng, def: FaultDef, cls: FaultLevel): number {
   return clamp(v, def.lo, def.hi)
 }
 
-/** 1 セットの崩れの計画：0〜2 個。範囲は全レップ／後半だけ／1 レップだけ */
-export function planFaults(r: Rng, ex: Ex, n: number, _mode: GenMode, front: boolean): FaultPlan {
+/**
+ * 1 セットの崩れの計画：0〜2 個。範囲は全レップ／後半だけ／1 レップだけ。
+ * g2：安全に関わる崩れがある種目では、先に別の乱数 1 つで「強制で入れるか」を決める。入れないセットは、g1 と同じ流れ
+ * （＝自然な分布）で計画する。入れるセットは、安全の崩れを 1 つ入れ（段階は 軽い 25%・はっきり 75%）、残りを自然に 0〜1 個足す。
+ */
+export function planFaults(r: Rng, ex: Ex, n: number, _mode: GenMode, front: boolean, boostRng?: Rng): FaultPlan {
   void _mode
-  const u = r()
-  const count = u < 0.4 ? 0 : u < 0.8 ? 1 : 2
   const pool = faultDefsFor(ex).filter(d => front || !d.frontOnly)
+  const safePool = pool.filter(d => d.safety)
+  let boosted = false
+  let forced: FaultDef | undefined
+  if (boostRng && safePool.length > 0) {
+    const frontSafe = safePool.some(d => d.frontOnly)
+    if (boostRng() < (frontSafe ? SAFETY_BOOST_P_FRONT : SAFETY_BOOST_P)) {
+      forced = pick(boostRng, safePool)
+      boosted = true
+    }
+  }
   const items: FaultItem[] = []
-  for (let k = 0; k < count && pool.length > 0; k++) {
-    const def = pick(r, pool)
-    pool.splice(pool.indexOf(def), 1)
-    const cls = pick(r, ['mild', 'borderline', 'clear'] as const)
+  const place = (def: FaultDef, cls: 'mild' | 'borderline' | 'clear'): FaultItem => {
     const target = drawTarget(r, def, cls)
     // 1 レップ目との比で決まる崩れは、2 レップ目以降にだけ入れる
     const relative = def.code === 'rom-drop' || def.code === 'shallow-hinge'
@@ -109,9 +125,28 @@ export function planFaults(r: Rng, ex: Ex, n: number, _mode: GenMode, front: boo
     else if (sc < 0.7) reps = Array.from({ length: n }, (_, i) => i).filter(i => i >= Math.max(first, Math.ceil(n / 2)))
     else reps = [first + Math.floor(r() * Math.max(1, n - first))]
     if (reps.length === 0) reps = [n - 1]
-    items.push({ def, cls, target, reps })
+    return { def, cls, target, reps }
   }
-  return { items }
+  if (forced) {
+    pool.splice(pool.indexOf(forced), 1)
+    items.push(place(forced, boostRng!() < 0.25 ? 'mild' : 'clear'))
+    const extra = r() < 0.5 ? 0 : 1
+    for (let k = 0; k < extra && pool.length > 0; k++) {
+      const def = pick(r, pool)
+      pool.splice(pool.indexOf(def), 1)
+      items.push(place(def, pick(r, ['mild', 'borderline', 'clear'] as const)))
+    }
+    return { items, boosted }
+  }
+  const u = r()
+  const count = u < 0.4 ? 0 : u < 0.8 ? 1 : 2
+  for (let k = 0; k < count && pool.length > 0; k++) {
+    const def = pick(r, pool)
+    pool.splice(pool.indexOf(def), 1)
+    const cls = pick(r, ['mild', 'borderline', 'clear'] as const)
+    items.push(place(def, cls))
+  }
+  return { items, boosted }
 }
 
 /** 計画をレップのパラメータに反映する（レップごとの崩れの注入量 f と、深さ・テンポの変更） */

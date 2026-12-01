@@ -9,20 +9,22 @@
  */
 
 import type { FormExerciseKey, JointSource, Landmark, Pose } from './types'
-import { CONFIG, MAIN_JOINTS, MIN_VISIBILITY, SIDE_INDEX, computeAngles, computeMainAngle } from './rules'
+import { CONFIG, MAIN_JOINTS, SIDE_INDEX, computeAngles, computeMainAngle } from './rules'
 import type { Joint, Side } from './rules'
 import type { MeasureFrame } from './measure'
+import { DEFAULT_TUNING, resolveTuning } from './tuning'
+import type { FormTuning } from './tuning'
 
 /** 補間の最大の欠け（コマ数）。【設計値・暫定】 */
-export const FILL_MAX_FRAMES = 6
+export const FILL_MAX_FRAMES = DEFAULT_TUNING.FILL_MAX_FRAMES
 /** 補間の最大の欠け（ミリ秒）。【設計値・暫定】 */
-export const FILL_MAX_MS = 200
+export const FILL_MAX_MS = DEFAULT_TUNING.FILL_MAX_MS
 /** 傾きを求めるときに使う、欠けの前後それぞれの measured のコマ数（最大）。【設計値・暫定】 */
 export const SLOPE_FRAMES = 3
 /** 画面上の骨の長さが立位の長さのこの倍を超えたら外れ値。遠近の効果（距離 2.5m・奥行き差 ±0.3m で約 ±12%）を見込む。【設計値・暫定】 */
-export const OUTLIER_LENGTH_RATIO = 1.15
+export const OUTLIER_LENGTH_RATIO = DEFAULT_TUNING.OUTLIER_LENGTH_RATIO
 /** 1コマの飛び：骨の長さに対するこの倍を超えて動き、次のコマで戻る。【設計値・暫定】 */
-export const SPIKE_RATIO = 0.5
+export const SPIKE_RATIO = DEFAULT_TUNING.SPIKE_RATIO
 /** 膝・肘の内角の下限（度）。これ未満は左右の取り違えなどによる外れ値。【設計値・暫定】 */
 export const MIN_KNEE_ANGLE = 25
 export const MIN_ELBOW_ANGLE = 20
@@ -238,6 +240,8 @@ export const MIRROR_KEYS: readonly FormExerciseKey[] = ['squat', 'bench', 'rdl',
 export interface RefineOptions {
   /** 立位などで分かっている、画面上の骨の長さ（太もも／上腕、すね／前腕）。飛びの判定（SPIKE_RATIO×骨の長さ）に使う。無ければレップ内の中央値 */
   lens?: { a: number; b: number }
+  /** 調整の対象の定数の差し替え（tuning.ts）。無ければ既定値 */
+  tuning?: Partial<FormTuning>
 }
 
 const medianNum = (xs: number[]): number | undefined => {
@@ -257,6 +261,7 @@ const farOf = (side: Side): Side => (side === 'left' ? 'right' : 'left')
  * 欠けが無ければ frames をそのまま返す。lateral は補正しない（左右の腕を使うため）。
  */
 export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: RefineOptions = {}): MeasureFrame[] {
+  const T = resolveTuning(opts.tuning)
   if (key === 'lateral' || frames.length < 3) return frames
   const joints = CONFIG[key].joints
   const main = MAIN_JOINTS[key]
@@ -286,7 +291,7 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
       })()
   if (L > 0) {
     for (const j of joints) {
-      const spikes = findSpikes(pos[j].map(p => (p ? { x: p.x, y: p.y } : undefined)), L)
+      const spikes = findSpikes(pos[j].map(p => (p ? { x: p.x, y: p.y } : undefined)), L, T.SPIKE_RATIO)
       spikes.forEach((sp, i) => {
         if (sp) { meas[j][i] = false; pos[j][i] = undefined }
       })
@@ -296,8 +301,8 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
   // 2. 関節ごとに補間（x と y は同じ欠けなので、同じコマが埋まる）
   const filled: Record<string, { x: (number | undefined)[]; y: (number | undefined)[]; source: GapSource[] }> = {}
   for (const j of joints) {
-    const fx = fillGaps(pos[j].map(p => p?.x), times)
-    const fy = fillGaps(pos[j].map(p => p?.y), times)
+    const fx = fillGaps(pos[j].map(p => p?.x), times, { maxFrames: T.FILL_MAX_FRAMES, maxMs: T.FILL_MAX_MS })
+    const fy = fillGaps(pos[j].map(p => p?.y), times, { maxFrames: T.FILL_MAX_FRAMES, maxMs: T.FILL_MAX_MS })
     filled[j] = { x: fx.values, y: fy.values, source: fx.source.map((sx, i) => (sx === 'interpolated' && fy.source[i] === 'interpolated' ? 'interpolated' : sx === 'measured' ? 'measured' : 'missing')) }
   }
 
@@ -321,7 +326,7 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
     if (MIRROR_KEYS.includes(key) && f.pose && main.some(j => src[j] === 'missing')) {
       mirror = main.every(j => {
         const lm = f.pose?.[farIdx[j]]
-        return !!lm && (lm.visibility ?? 0) >= MIN_VISIBILITY
+        return !!lm && (lm.visibility ?? 0) >= T.MIN_VISIBILITY
       })
     }
     const orig = f.src
@@ -340,8 +345,8 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
         pts[j] = f.pts?.[j]
       } else if (src[j] === 'interpolated') {
         // 補間した点。visibility は「見えている」ぎりぎりにして、他の計測が使えるようにする（推定の印は src に付いている）
-        pts[j] = { x: filled[j].x[i] as number, y: filled[j].y[i] as number, z: 0, visibility: MIN_VISIBILITY }
-      } else if (f.pose && (f.pose[farIdx[j]]?.visibility ?? 0) >= MIN_VISIBILITY && mirror) {
+        pts[j] = { x: filled[j].x[i] as number, y: filled[j].y[i] as number, z: 0, visibility: T.MIN_VISIBILITY }
+      } else if (f.pose && (f.pose[farIdx[j]]?.visibility ?? 0) >= T.MIN_VISIBILITY && mirror) {
         // （代用したコマで、主関節以外が欠けているとき）奥側の同じ関節
         pts[j] = f.pose[farIdx[j]]
         src[j] = 'mirrored'

@@ -26,7 +26,7 @@ const BEFORE_GAP6 = 4.99
 
 function track(spec: SceneSpec, key: 'squat' | 'bench' | 'curl' = spec.exercise) {
   const sc = makeScene(spec)
-  const tr = new RepTracker(key)
+  const tr = new RepTracker(key, undefined, { BOTTOM_FIT_MS: 0 })
   for (const f of sc.frames) tr.push(f.pose ? toAspectCorrected(f.pose, sc.aspect) : undefined, f.t, f.world)
   const reps = tr.flush()
   return { sc, reps, errors: reps.map((r, i) => r.minAngle - (sc.truth[i]?.minAngle ?? NaN)) }
@@ -140,7 +140,7 @@ describe('補正の効果（スクワット、膝の最小角度、真値 80°�
     const len = (i: number, j: number) => Math.hypot(p[i].x - p[j].x, p[i].y - p[j].y)
     const sc = makeScene(spec)
     const run = (standing: boolean) => {
-      const tr = new RepTracker('squat')
+      const tr = new RepTracker('squat', undefined, { BOTTOM_FIT_MS: 0 })
       if (standing) tr.setRefLengths(len(LM.leftHip, LM.leftKnee), len(LM.leftKnee, LM.leftAnkle))
       for (const f of sc.frames) tr.push(f.pose ? toAspectCorrected(f.pose, sc.aspect) : undefined, f.t, f.world)
       return tr.flush()

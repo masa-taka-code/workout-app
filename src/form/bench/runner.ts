@@ -5,6 +5,7 @@
  * 各コマに渡す（判定は約 0.25 秒おき＝計算を軽くするための間引き）。
  */
 import { analyzeSet } from '../analysis'
+import { buildBaseline } from '../baseline'
 import { matchReps } from '../answerKey'
 import { RepTracker } from '../engine'
 import { toAspectCorrected } from '../geometry'
@@ -14,9 +15,10 @@ import { judgeWorldTrust } from '../world'
 import { faultDefsFor, LEVELS } from '../sim/faults'
 import type { SceneV2 } from '../sim/scene'
 import type { Ex } from '../sim/types'
-import type { FormContext, RepResult } from '../types'
+import type { FormContext, PersonalBaseline, RepResult, StandingSnapshot } from '../types'
 import { SAFETY_CODES } from '../advice'
-import { SAFETY_MAX_ESTIMATED } from '../analysis'
+import { resolveTuning } from '../tuning'
+import type { FormTuning } from '../tuning'
 
 export interface SetRow {
   ex: Ex
@@ -47,6 +49,18 @@ export interface SetRow {
   /** world：真（崩れなし）か、アプリが信用したか（セット全体） */
   worldOk: 0 | 1
   worldTrust: 0 | 1
+  /** g2：world の崩れの種類（none・flat・noisy・flip）。flip は z の符号反転で、アプリの使い方では無害（world.ts・measure.ts は |Δz| か符号の組だけを使う） */
+  worldFault: string
+  /** g2：置き場所の真の理由。真の段階を決めた理由（frame・far・near・view・tilt・hidden）を「理由:段階」で '+' 連結。なければ '-' */
+  plWhy: string
+  /** g2：アプリが待機中の判定で挙げた理由の code を '+' 連結。なければ '-' */
+  plJudgedWhy: string
+  /** g2：安全に関わる崩れを強制で入れたセットか（入れなかったセットは自然な分布） */
+  boosted: 0 | 1
+  /** g2：真のレップすべて（アプリが数えられなかったものも含む）の、崩れごとの段階別の数。code 順に「なし,軽い,境目,はっきり」を ';' で連結 */
+  truthLv: string
+  /** g2：同じ人の基準セット（崩れなし 5 レップ）から自分の基準を作れたか */
+  hasBase: 0 | 1
   /** 向き：真の φ と、アプリが出した φ（レップの中央値）。出ていなければ -1 */
   phiApp: number
   viewApp: string
@@ -89,21 +103,30 @@ export interface RepRow {
   lv: string
   dt: string
   jd: string
+  /** g2：自分の基準を渡したときの検出の有無（dt と同じ並び）。基準が作れなかったセットは dt と同じ */
+  dtP: string
 }
 
 export const codesOf = (ex: Ex): string[] => faultDefsFor(ex).map(d => d.code)
 
 /** 判定の対象にしたレップか：信頼度・置き場所を通っている。安全に関わる崩れは推定が多いレップを除く。正面でしか判定しない崩れは正面のみ */
-function judgedFor(code: string, r: RepResult): boolean {
+function judgedFor(code: string, r: RepResult, T: FormTuning): boolean {
   const m = r.metrics
-  if (m && (m.confidence < 0.6 || m.placementOk === false)) return false
-  if (m && SAFETY_CODES.includes(code) && (m.estimatedRatio ?? 0) >= SAFETY_MAX_ESTIMATED) return false
+  if (m && (m.confidence < T.MIN_CONFIDENCE || m.placementOk === false)) return false
+  if (m && SAFETY_CODES.includes(code) && (m.estimatedRatio ?? 0) >= T.SAFETY_MAX_ESTIMATED) return false
   if (code === 'knee-valgus' && !(m?.view === 'front' && m.viewOk === 'ok')) return false
   return true
 }
 
-export function runSet(sc: SceneV2, ns: string, cell: number, set: number): { set: SetRow; reps: RepRow[] } {
-  const t0 = performance.now()
+interface Tracked {
+  reps: RepResult[]
+  snap: StandingSnapshot | undefined
+  standJudge: { level: string; reasons: { kind: string; severity: string }[] }
+  fixed: { tiltDeg?: number; segLen?: number }
+}
+
+/** 1 セット分の姿勢データを RepTracker に通す（アプリの流れ。待機中の立位 → 計測中の窓の判定） */
+function trackScene(sc: SceneV2, tuning?: Partial<FormTuning>): Tracked {
   const key = sc.ex
   const frames = sc.frames
   const aspect = sc.aspect
@@ -118,7 +141,7 @@ export function runSet(sc: SceneV2, ns: string, cell: number, set: number): { se
   const snap = stand.length > 0 ? standingSnapshot(key, stand) : undefined
   const fixed = snap ? { tiltDeg: snap.tiltDeg, segLen: snap.segA + snap.segB } : {}
 
-  const tracker = new RepTracker(key)
+  const tracker = new RepTracker(key, undefined, tuning)
   tracker.setRefLengths(snap?.segA, snap?.segB)
   const win = new PlacementWindow()
   const every = Math.max(1, Math.round(sc.fps / 4))
@@ -131,9 +154,35 @@ export function runSet(sc: SceneV2, ns: string, cell: number, set: number): { se
     if (k++ % every === 0) level = win.judge(key, { aspect, fixed }).level
     tracker.push(pose, f.t, f.world, { placement: level, tiltDeg: fixed.tiltDeg })
   }
-  const reps = tracker.flush()
-  const ctx: FormContext = { key, exerciseId: key, weight: 0, history: [], tiltUnknown: fixed.tiltDeg === undefined, standing: snap }
+  return { reps: tracker.flush(), snap, standJudge: standJudge as Tracked['standJudge'], fixed }
+}
+
+/** 同じ人の基準セット（崩れなしの 5 レップ）から、アプリと同じ手順で自分の基準を作る。作れなければ undefined */
+function personalFrom(baseSc: SceneV2 | undefined, tuning?: Partial<FormTuning>): PersonalBaseline | undefined {
+  if (!baseSc) return undefined
+  const t = trackScene(baseSc, tuning)
+  const r = buildBaseline(baseSc.ex, t.reps, { weight: 0, standing: t.snap, date: '2026-01-01' })
+  return 'baseline' in r ? r.baseline : undefined
+}
+
+export interface RunOpts {
+  /** 調整の対象の定数の差し替え（tune.ts が環境変数 BENCH_TUNING で渡す） */
+  tuning?: Partial<FormTuning>
+  /** 同じ人の基準セット（崩れなし・5 レップ）。あれば、自分の基準を渡したときの検出も記録する */
+  baseSc?: SceneV2
+}
+
+export function runSet(sc: SceneV2, ns: string, cell: number, set: number, opts: RunOpts = {}): { set: SetRow; reps: RepRow[] } {
+  const t0 = performance.now()
+  const key = sc.ex
+  const frames = sc.frames
+  const tuning = opts.tuning
+  const T = resolveTuning(tuning)
+  const { reps, snap, standJudge, fixed } = trackScene(sc, tuning)
+  const ctx: FormContext = { key, exerciseId: key, weight: 0, history: [], tiltUnknown: fixed.tiltDeg === undefined, standing: snap, ...(tuning ? { tuning } : {}) }
   const report = analyzeSet(reps, ctx)
+  const personal = personalFrom(opts.baseSc, tuning)
+  const reportP = personal ? analyzeSet(reps, { ...ctx, personal }) : report
 
   // world の判定（セット全体）
   const wt = judgeWorldTrust(key, frames.map(f => ({ world: f.world })), { side: sc.mainSide })
@@ -144,6 +193,8 @@ export function runSet(sc: SceneV2, ns: string, cell: number, set: number): { se
   const codes = codesOf(key)
   const detectedBy = new Map<string, Set<number>>()
   for (const f of report.faults) detectedBy.set(f.code, new Set(f.reps))
+  const detectedByP = new Map<string, Set<number>>()
+  for (const f of reportP.faults) detectedByP.set(f.code, new Set(f.reps))
 
   const phis = reps.map(r => r.metrics?.phiDeg).filter((v): v is number => v !== undefined).sort((a, b) => a - b)
   const views = reps.map(r => r.metrics?.view ?? 'unknown')
@@ -156,7 +207,11 @@ export function runSet(sc: SceneV2, ns: string, cell: number, set: number): { se
     occluded: sc.strata.occluded ? 1 : 0, swapped: sc.strata.swapped ? 1 : 0, heightBand: sc.strata.heightBand,
     handheld: F.handheldDeg > 0 ? 1 : 0, lite: F.lite ? 1 : 0, nearSide: sc.nearSide, mirrored: F.mirrored ? 1 : 0,
     plTruth: sc.truth.placement.level, plJudged: standJudge.level,
-    worldOk: sc.truth.worldOk ? 1 : 0, worldTrust: wt.trust ? 1 : 0,
+    worldOk: sc.truth.worldOk ? 1 : 0, worldTrust: wt.trust ? 1 : 0, worldFault: F.worldFault,
+    plWhy: sc.truth.placement.reasons.length ? sc.truth.placement.reasons.join('+') : '-',
+    plJudgedWhy: standJudge.reasons.length ? standJudge.reasons.map(x => `${x.kind}:${x.severity}`).join('+') : '-',
+    boosted: sc.truth.boosted ? 1 : 0, hasBase: personal ? 1 : 0,
+    truthLv: faultDefsFor(key).map(d => LEVELS.map(l => truth.filter(t => t.faults[d.code].level === l).length).join(',')).join(';'),
     phiApp: phis.length ? phis[phis.length >> 1] : -1, viewApp, ms: 0,
   }
   const rows: RepRow[] = []
@@ -168,21 +223,23 @@ export function runSet(sc: SceneV2, ns: string, cell: number, set: number): { se
     let lv = ''
     let dt = ''
     let jd = ''
+    let dtP = ''
     defs.forEach(d => {
       lv += LEVELS.indexOf(t.faults[d.code].level)
       dt += detectedBy.get(d.code)?.has(r.index) ? '1' : '0'
-      jd += judgedFor(d.code, r) ? '1' : '0'
+      jd += judgedFor(d.code, r, T) ? '1' : '0'
+      dtP += detectedByP.get(d.code)?.has(r.index) ? '1' : '0'
     })
     rows.push({
       s: setRow, ti: t.index, a: t.angle3d, b: t.angle2d, c: r.minAngle, tt: t.bottomT, ta: r.bottomT ?? NaN,
       eB: t.eccB, cB: t.conB, eA: t.eccA, cA: t.conA, ea: r.eccentricSec, ca: r.concentricSec,
       conf: mt?.confidence ?? 0,
-      use: mt && (mt.confidence < 0.6 || mt.placementOk === false) ? 0 : 1,
+      use: mt && (mt.confidence < T.MIN_CONFIDENCE || mt.placementOk === false) ? 0 : 1,
       pl: mt?.placementOk === undefined ? -1 : mt.placementOk ? 1 : 0,
       er: mt?.estimatedRatio ?? 0, be: mt?.bottomEstimated ? 1 : 0, mir: mt?.mirrored ? 1 : 0,
       view: mt?.view ?? 'unknown', vok: mt?.viewOk ?? 'caution',
       wt: mt?.worldTrust === undefined ? -1 : mt.worldTrust ? 1 : 0,
-      phi: mt?.phiDeg ?? -1, lv, dt, jd,
+      phi: mt?.phiDeg ?? -1, lv, dt, jd, dtP,
     })
   }
   setRow.ms = Math.round((performance.now() - t0) * 10) / 10

@@ -222,7 +222,7 @@ describe('答え合わせ用の記録（最下点の時刻・側）', () => {
 describe('基準（baseline）', () => {
   it('基準より可動域が狭いと short-rom と romPct が付く', () => {
     const base = { romDeg: 100, minAngle: 70, maxAngle: 170 }
-    const t = new RepTracker('squat', base)
+    const t = new RepTracker('squat', base, { BOTTOM_FIT_MS: 0 })
     const { last } = run(t, squatPath([90]), (f) => squatPose(f.angle, 20))
     const r = last.reps[0]
     expect(r.romPct).toBeCloseTo(0.8, 2)

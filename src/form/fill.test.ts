@@ -286,7 +286,7 @@ function mae(spec: Omit<SceneSpec, 'seed'>, n: number, shift: number, mode: 'fil
     const base = makeScene({ ...spec, seed: seed0 + s })
     const sc = n > 0 ? makeScene({ ...spec, seed: seed0 + s, occlusions: occlusionsAt(base, n, shift) }) : base
     if (mode === 'tracker') {
-      const tr = new RepTracker('squat')
+      const tr = new RepTracker('squat', undefined, { BOTTOM_FIT_MS: 0 })
       for (const f of sc.frames) tr.push(f.pose ? toAspectCorrected(f.pose, sc.aspect) : undefined, f.t, f.world)
       const r = tr.flush()
       expect(r).toHaveLength(5)

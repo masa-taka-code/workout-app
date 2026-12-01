@@ -12,6 +12,8 @@ import type { PlacementLevel } from './placement'
 import type { Joint, Side } from './rules'
 import { lift3dAngle, lift3dSupported } from './lift3d'
 import type { Lift3dLens } from './lift3d'
+import { DEFAULT_TUNING, resolveTuning } from './tuning'
+import type { FormTuning } from './tuning'
 
 const RAD = 180 / Math.PI
 
@@ -30,8 +32,8 @@ const ANGLE_TERM: Record<ViewOk, number> = { ok: 1, caution: 0.8, ng: 0.4 }
 const VIS_LOW = 0.5
 const VIS_HIGH = 0.8
 /** 体節長が「安定」とみなす、セット内の中央値に対する比の範囲 */
-const STABLE_MIN = 0.85
-const STABLE_MAX = 1.15
+const STABLE_MIN = DEFAULT_TUNING.STABLE_MIN
+const STABLE_MAX = DEFAULT_TUNING.STABLE_MAX
 /** スティッキングポイント：ピーク（谷）とみなす速度の変化の大きさ（ピーク速度に対する割合、暫定） */
 const STICK_DROP = 0.1
 /** 伸張側の範囲（暫定）：squat は膝の内角がこれ以下（屈曲 90° 以上）、bench は肘がこれ以下 */
@@ -184,11 +186,13 @@ export function combineConfidence(visTerm: number, viewOk: ViewOk, stability: nu
 }
 
 /** 体節長の安定度：セット内の中央値に対する比が 0.85〜1.15 に入るフレームの割合 */
-export function segmentStability(frames: MeasureFrame[], medA: number | undefined, medB: number | undefined): number {
+export function segmentStability(
+  frames: MeasureFrame[], medA: number | undefined, medB: number | undefined, range: { min: number; max: number } = { min: STABLE_MIN, max: STABLE_MAX },
+): number {
   if (!medA || !medB) return 0
   const withSeg = frames.filter((f) => f.segA !== undefined && f.segB !== undefined)
   if (withSeg.length === 0) return 0
-  const inRange = (v: number, m: number) => v / m >= STABLE_MIN && v / m <= STABLE_MAX
+  const inRange = (v: number, m: number) => v / m >= range.min && v / m <= range.max
   const ok = withSeg.filter((f) => inRange(f.segA as number, medA) && inRange(f.segB as number, medB))
   return ok.length / withSeg.length
 }
@@ -365,6 +369,8 @@ export interface RepWindow {
   /** 最も曲がった時点 */
   minT: number
   endT: number
+  /** 最下点の決め直し（bottom.ts）で出した最下点の主角度。あれば、最下点のコマの主角度をこの値に置き換えて、最下点の指標を出す */
+  bottomAngle?: number
 }
 
 /** measureRep の追加の入力 */
@@ -379,6 +385,8 @@ export interface MeasureOptions {
    * 記録だけで、採点・崩れの判定・基準には使わない。渡さなければ計算しない
    */
   lift3d?: Lift3dLens
+  /** 調整の対象の定数の差し替え（tuning.ts）。無ければ既定値。MIN_VISIBILITY はここでは使わない（engine・fill の「見えている」判定にだけ効く） */
+  tuning?: Partial<FormTuning>
 }
 
 /** 最下点のコマの 3D の内角（度）。実測でない点が含まれる・world が無い・側が分からないときは undefined */
@@ -397,11 +405,11 @@ function bottomAngle3d(key: FormExerciseKey, f: MeasureFrame, lens: Lift3dLens):
 }
 
 /** 設計値・暫定：最下点の前後これだけのコマ数以内に、推定のコマ（主関節の 3 点のどれかが measured でない）があれば、最下点は推定 */
-export const BOTTOM_NEAR_FRAMES = 3
+export const BOTTOM_NEAR_FRAMES = DEFAULT_TUNING.BOTTOM_NEAR_FRAMES
 /** 設計値・暫定：奥側で代用したコマの確信度の係数（コマ単位で掛けて平均する）。論文の値：隠れた側のばらつきは約 2 倍（PMID 37943887、抄録） */
-export const MIRRORED_FACTOR = 0.7
+export const MIRRORED_FACTOR = DEFAULT_TUNING.MIRRORED_FACTOR
 /** 設計値・暫定：推定のコマの割合による確信度の下げ幅（確信度 ×(1 − この値×割合)） */
-export const ESTIMATED_PENALTY = 0.5
+export const ESTIMATED_PENALTY = DEFAULT_TUNING.ESTIMATED_PENALTY
 
 export interface MeasureResult {
   metrics: RepMetrics
@@ -486,14 +494,15 @@ export function measureRep(
   const { view, viewOk, phi } = judgeView(vis, key, worldOk)
   const medA = median(set.segA)
   const medB = median(set.segB)
-  const stability = segmentStability(vis, medA, medB)
+  const T = resolveTuning(opts.tuning)
+  const stability = segmentStability(vis, medA, medB, { min: T.STABLE_MIN, max: T.STABLE_MAX })
 
   // 見えない部分の補正（fill.ts）の印：推定のコマの割合、奥側で代用したコマの割合
   const estimatedRatio = frames.length > 0 ? frames.filter(isEstimatedFrame).length / frames.length : 0
   const mirroredRatio = frames.length > 0 ? frames.filter((f) => f.src && Object.values(f.src).includes('mirrored')).length / frames.length : 0
   // 設計値・暫定：確信度 ×(1 − 0.5×推定の割合) ×（代用したコマは 0.7 倍のコマ単位の平均）
   const conf = combineConfidence(visTerm, viewOk, stability, missing)
-    * (1 - ESTIMATED_PENALTY * estimatedRatio) * (1 - (1 - MIRRORED_FACTOR) * mirroredRatio)
+    * (1 - T.ESTIMATED_PENALTY * estimatedRatio) * (1 - (1 - T.MIRRORED_FACTOR) * mirroredRatio)
   const metrics: RepMetrics = {
     confidence: round(clamp(conf, 0, 1), 2),
     view,
@@ -538,18 +547,23 @@ export function measureRep(
   // 最も曲がったフレーム（同値なら最初）
   let bottom = vis[0]
   for (const f of vis) if ((f.angle as number) < (bottom.angle as number)) bottom = f
+  // 最下点の決め直しがあれば、最下点のコマの主角度を置き換える（最下点の角度から出す指標を、下ぶれした最小値でなく決め直した値にする）
+  const rawBottom = bottom
+  if (win.bottomAngle !== undefined) {
+    bottom = { ...bottom, angle: win.bottomAngle, angles: { ...bottom.angles, [CONFIG[key].main]: win.bottomAngle } }
+  }
 
   // 最下点が推定か：最下点の前後に、主関節の 3 点のどれかが measured でないコマがある（補間・代用・埋められなかった）
   const notMeasuredMain = (f: MeasureFrame | undefined): boolean =>
     !!f?.src && MAIN_JOINTS[key].some((j) => f.src?.[j] !== 'measured')
-  const bi = frames.indexOf(bottom)
-  for (let k = Math.max(0, bi - BOTTOM_NEAR_FRAMES); k <= Math.min(frames.length - 1, bi + BOTTOM_NEAR_FRAMES); k++) {
+  const bi = frames.indexOf(rawBottom)
+  for (let k = Math.max(0, bi - T.BOTTOM_NEAR_FRAMES); k <= Math.min(frames.length - 1, bi + T.BOTTOM_NEAR_FRAMES); k++) {
     if (notMeasuredMain(frames[k])) { metrics.bottomEstimated = true; break }
   }
 
   // 試験的な 3D 角度（記録だけ。world を信用できるときだけ）
   if (opts.lift3d && opts.worldTrust === true && lift3dSupported(key)) {
-    const bi3 = frames.indexOf(bottom)
+    const bi3 = frames.indexOf(rawBottom)
     const vals: number[] = []
     for (let k = Math.max(0, bi3 - 1); k <= Math.min(frames.length - 1, bi3 + 1); k++) {
       const v = bottomAngle3d(key, frames[k], opts.lift3d)

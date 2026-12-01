@@ -35,7 +35,7 @@ function runAll(
   make: (f: PathFrame, i: number) => Pose,
   world?: (f: PathFrame, i: number) => Pose | undefined,
 ): RepResult[] {
-  const t = new RepTracker(key)
+  const t = new RepTracker(key, undefined, { BOTTOM_FIT_MS: 0 })
   let reps: RepResult[] = []
   frames.forEach((f, i) => {
     reps = t.push(make(f, i), f.t, world?.(f, i)).reps
@@ -595,7 +595,7 @@ describe('RepTracker と metrics', () => {
   })
 
   it('reset の後は、セットの統計（1レップ目の軌道・速度の基準）も捨てる', () => {
-    const t = new RepTracker('bench')
+    const t = new RepTracker('bench', undefined, { BOTTOM_FIT_MS: 0 })
     const frames = concat([{ top: 170, bottoms: [60], downSec: 1.5, upSec: 1 }])
     for (const f of frames) t.push(benchPose(f.angle), f.t)
     t.reset()
@@ -606,7 +606,7 @@ describe('RepTracker と metrics', () => {
   })
 
   it('reset の後の1レップ目は、前のセットの速度に関係なく velocityLossPct が 0', () => {
-    const t = new RepTracker('squat')
+    const t = new RepTracker('squat', undefined, { BOTTOM_FIT_MS: 0 })
     const fast = concat([{ top: 170, bottoms: [70], downSec: 1.5, upSec: 1 }])
     for (const f of fast) t.push(squatPose(f.angle, 20), f.t)
     t.reset()

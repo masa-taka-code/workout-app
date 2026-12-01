@@ -12,7 +12,9 @@ import { join } from 'node:path'
 import { GENERATOR_VERSION } from '../sim/scene'
 import { buildSections } from './metrics'
 import type { Data, Section } from './metrics'
-import { CELLS } from './conditions'
+import { CELLS, EXERCISES } from './conditions'
+import { codesOf } from './runner'
+import { SAFETY_CODES } from '../advice'
 import type { RepRow, SetRow } from './runner'
 
 export const RESULTS_DIR = join(process.cwd(), 'bench-results')
@@ -28,9 +30,15 @@ export interface RunMeta {
   node: string
   exercises: string[]
   note?: string
+  /** 調整の対象の定数の差し替え（BENCH_TUNING）。無ければ省略 */
+  tuning?: unknown
+  /** 種目ごとの崩れの code の並び（rows.json の lv・dt・jd・dtP の並びと同じ）と、安全に関わる code（tune.ts が読む） */
+  faultCodes?: Record<string, string[]>
+  safetyCodes?: string[]
 }
 
 export function gitSha(): string {
+  if (process.env.BENCH_SHA) return process.env.BENCH_SHA
   try {
     return execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim() || 'nogit'
   } catch {
@@ -40,7 +48,7 @@ export function gitSha(): string {
 
 export const today = (): string => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
 
-const REP_COLS = ['ti', 'a', 'b', 'c', 'tt', 'ta', 'eB', 'cB', 'eA', 'cA', 'ea', 'ca', 'conf', 'use', 'pl', 'er', 'be', 'mir', 'view', 'vok', 'wt', 'phi', 'lv', 'dt', 'jd'] as const
+const REP_COLS = ['ti', 'a', 'b', 'c', 'tt', 'ta', 'eB', 'cB', 'eA', 'cA', 'ea', 'ca', 'conf', 'use', 'pl', 'er', 'be', 'mir', 'view', 'vok', 'wt', 'phi', 'lv', 'dt', 'jd', 'dtP'] as const
 const r3 = (v: number): number | null => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : null)
 
 export function savePart(runId: string, ex: string, data: Data): void {
@@ -124,15 +132,17 @@ export function finalize(runId: string, meta: Omit<RunMeta, 'date' | 'sha' | 'ge
   const data = loadParts(runId)
   if (data.sets.length === 0) return undefined
   const full: RunMeta = { ...meta, date: today(), sha: gitSha(), generator: GENERATOR_VERSION, node: process.version }
+  if (process.env.BENCH_TUNING) full.tuning = JSON.parse(process.env.BENCH_TUNING)
+  full.faultCodes = Object.fromEntries(EXERCISES.map(ex => [ex, codesOf(ex)]))
+  full.safetyCodes = [...SAFETY_CODES]
   const names: Record<number, string> = {}
   for (const c of CELLS) names[c.id] = c.name
   const sections = buildSections(data, names)
   mkdirSync(RESULTS_DIR, { recursive: true })
-  const stem = `${full.date}-${full.sha}-${full.ns}-${full.scale}`
-  const prevFiles = readdirSync(RESULTS_DIR)
-    .filter(f => f.endsWith(`-${full.ns}-${full.scale}.summary.json`) && !f.startsWith(stem))
-    .sort()
-  const prev = prevFiles.length ? join(RESULTS_DIR, prevFiles[prevFiles.length - 1]) : undefined
+  const tag = process.env.BENCH_TAG ? `-${process.env.BENCH_TAG}` : ''
+  const stem = process.env.BENCH_OUT ? process.env.BENCH_OUT : `${full.date}-${full.sha}${tag}-${full.ns}-${full.scale}`
+  // 前回との差分表：BENCH_PREV（summary.json のパス）を指定したときだけ作る
+  const prev = process.env.BENCH_PREV && existsSync(process.env.BENCH_PREV) ? process.env.BENCH_PREV : undefined
   const all = [...sections, ...diffSections(sections, prev)]
   writeFileSync(join(RESULTS_DIR, `${stem}.md`), renderMarkdown(full, all))
   writeFileSync(join(RESULTS_DIR, `${stem}.summary.json`), JSON.stringify({ meta: full, sections: all }, null, 1))

@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "bench": "vitest run --config vitest.bench.config.ts",
-    "bench:quick": "vitest run --config vitest.bench.config.ts --mode quick"
+    "bench:quick": "vitest run --config vitest.bench.config.ts --mode quick",
+    "bench:tune": "node --no-warnings src/form/bench/tune.ts"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.2.3",

@@ -6,30 +6,28 @@ import type { Exercise } from '../types'
 import type {
   Baseline, FormExerciseKey, FrameResult, Issue, JointSource, Landmark, Phase, Pose, RepResult, SetSummary,
 } from './types'
-import { CONFIG, MAIN_JOINTS, MIN_VISIBILITY, SIDE_INDEX, computeAngles, computeMainAngle, formIssues, isLegKey, makeIssue } from './rules'
+import { CONFIG, MAIN_JOINTS, SIDE_INDEX, computeAngles, computeMainAngle, formIssues, isLegKey, makeIssue } from './rules'
 import type { Joint, RepStats, Side } from './rules'
 import { LM } from './types'
-import { isAngleOutOfRange, isOutlierLength, refineRep, SPIKE_RATIO } from './fill'
+import { isAngleOutOfRange, isOutlierLength, refineRep } from './fill'
+import { fitBottom, noiseSd, p80median, reboundBounds } from './bottom'
+import { resolveTuning } from './tuning'
+import type { FormTuning } from './tuning'
 import { makeFrame, measureRep, median } from './measure'
 import type { MeasureFrame, SetStats } from './measure'
 import type { PlacementLevel } from './placement'
 import { correctTilt, needsTiltCorrection } from './tilt'
 import { judgeWorldTrust } from './world'
 
-/** 外れ値対策の中央値フィルタの窓（直近のフレーム数）。MediaPipe が内部で平滑化するので、それ以上はかけない */
-const MEDIAN_WINDOW = 3
-const SIDE_SWITCH_MARGIN = 0.1
-const START_DROP = 10
 /**
- * 設計値・暫定：下ろす/上げる時間の計測の起点・終点を決める「伸びきり」の許容角度（度）。
- * レップの開始・終了は、そのレップ直前の伸びきりの最大角度（topPeak）からこの角度以内に戻った最後/最初のフレームとする。
- * 論文の値ではない。3° は角度推定のノイズ（中央値フィルタ後で 1〜2° 程度）より少し大きい値として仮置きした。
+ * 調整の対象の定数（MEDIAN_WINDOW・START_DROP・TOP_TOLERANCE・POST_WAIT_MS・SPIKE_RESYNC・OUTLIER_STREAK_RESET など）は tuning.ts に移した。
+ * 値と意味はそちらを見る（既定値は移す前と同じ。すべて設計値・暫定で、論文の値ではない）。
  */
-const TOP_TOLERANCE = 3
+const SIDE_SWITCH_MARGIN = 0.1
 /** 時間計測の起点をさかのぼるための角度の履歴の長さ（ミリ秒）。設計値・暫定 */
 const HISTORY_MS = 3000
-/** 上の位置（top）を超えてから、伸びきりに戻るのを待つ最長時間（ミリ秒）。設計値・暫定 */
-const POST_WAIT_MS = 1000
+/** 設計値・暫定：伸びきりの区間の角度を、基準・ノイズの推定のために残す最大のコマ数 */
+const TOP_ANGLES_MAX = 90
 const MIN_MOTION = 30
 const MAX_REP_MS = 8000
 const CUE_MS = 2000
@@ -39,22 +37,12 @@ const FAST_DOWN_SEC = 1.0
 const LEAN_CUE = '胸を起こして'
 /** bss：左右の足首の前後の差がこれ未満なら前脚を決めない（正規化座標） */
 const FRONT_LEG_MARGIN = 0.05
-/**
- * 設計値・暫定：1コマだけの飛び（外れ値）の判定。直前に受け入れた位置から、骨の長さの SPIKE_RATIO 倍（欠けたコマ数だけ余裕を足す）を超えて動いたら飛びとみなす。
- * 連続してこの回数、飛びと判定されたら、本当に動いたとみなして受け入れる（見失った後の取り直し）。論文の値ではない。
- */
-const SPIKE_RESYNC = 4
 /** 設計値・暫定：コマの間隔の目安（ミリ秒、30fps）。飛びの余裕を、欠けたコマ数で広げるのに使う */
 const NOMINAL_FRAME_MS = 1000 / 30
 /** 設計値・暫定：骨の長さの基準を出すのに必要な、実測のコマ数の下限（立位の長さ setRefLengths が無いときだけ。それまでの最初の数コマは外れ値を判定しない）と、先頭から取るコマ数（0.5 秒＝15 コマ。仕様 3.2）と、基準を出し直す間隔 */
 const REF_MIN_FRAMES = 5
 const REF_INITIAL_FRAMES = 15
 const REF_UPDATE_EVERY = 15
-/**
- * 設計値・暫定：外れ値と判定されたコマがこの回数続いたら、基準（骨の長さ・直前の位置）が合わなくなったとみなして取り直す
- * （最初のコマが飛んでいた・人が大きく動いた・立位の長さが合わなくなったとき、全部のコマを捨て続けないため）
- */
-const OUTLIER_STREAK_RESET = 8
 /** 設計値・暫定：world の履歴の最大コマ数（超えたら古い方から捨てる）。judgeWorldTrust に使う */
 const WORLD_BUF_MAX = 2400
 
@@ -145,8 +133,10 @@ interface ActiveRep {
   frames: MeasureFrame[]
   /** 開始前に最も伸びていたフレーム */
   lead?: MeasureFrame
-  /** 上の位置（top）を超えたあと、伸びきりに戻るのを待っている間の状態 */
-  post?: { crossT: number; peak: number; peakT: number; peakFrame: MeasureFrame }
+  /** 上の位置（top）を超えたあと、伸びきりに戻るのを待っている間の状態（angles はその間の主角度。TOP_REF の p80median 用） */
+  post?: { crossT: number; peak: number; peakT: number; peakFrame: MeasureFrame; angles: number[] }
+  /** レップ開始時点の直近の角度の履歴（開始の決め直し用。BOTTOM_FIT_MS > 0 のときだけ使う） */
+  pre?: { t: number; a: number }[]
 }
 
 const round = (v: number, digits: number): number => {
@@ -184,6 +174,8 @@ export class RepTracker {
   private lastCue?: { text: string; t: number }
   /** 伸びた状態（top）でいちばん角度が大きかったフレーム */
   private leadFrame?: MeasureFrame
+  /** 今の伸びきりの区間（top より上にいる間）の主角度。TOP_REF の p80median と TOP_TOL_K のノイズの推定に使う */
+  private topAngles: number[] = []
   /** 直近 HISTORY_MS 分の（時刻, 主角度）。レップ開始の時刻をさかのぼって決めるのに使う */
   private history: { t: number; a: number }[] = []
   private stats: SetStats = { segA: [], segB: [], worldLen: [], firstVelocities: [] }
@@ -207,9 +199,16 @@ export class RepTracker {
   /** 外れ値と判定されたコマが続いている数 */
   private flagStreak = 0
 
-  constructor(key: FormExerciseKey, baseline?: Baseline) {
+  /** 調整の対象の定数（tuning.ts。差し替えなければ既定値）。コンストラクタで 1 回だけ作る */
+  private readonly T: FormTuning
+  /** 伸びきりの許容角（度）。TOP_TOL_K があれば、伸びきりの区間の角度のノイズに比例させる（レップの開始のたびに tolFor で更新） */
+  private tol: number
+
+  constructor(key: FormExerciseKey, baseline?: Baseline, tuning?: Partial<FormTuning>) {
     this.key = key
     this.baseline = baseline
+    this.T = resolveTuning(tuning)
+    this.tol = this.T.TOP_TOLERANCE
   }
 
   /**
@@ -259,13 +258,13 @@ export class RepTracker {
     const src: Partial<Record<Joint, JointSource>> = {}
     for (const j of joints) {
       const lm = pose[SIDE_INDEX[side][j]]
-      if (lm && (lm.visibility ?? 0) >= MIN_VISIBILITY) {
+      if (lm && (lm.visibility ?? 0) >= this.T.MIN_VISIBILITY) {
         pts[j] = lm
         src[j] = 'measured'
       } else src[j] = 'missing'
     }
     if (this.flagOutliers(pts, src, timeMs)) {
-      if (++this.flagStreak >= OUTLIER_STREAK_RESET) this.resetRef()
+      if (++this.flagStreak >= this.T.OUTLIER_STREAK_RESET) this.resetRef()
     } else this.flagStreak = 0
     // 回数を数えるのは、主関節の 3 点が揃っているコマだけ（それ以外のコマは、レップの終わりの補正のために残す）
     if (!MAIN_JOINTS[this.key].every(j => src[j] === 'measured')) {
@@ -286,7 +285,7 @@ export class RepTracker {
       : { [cfg.main]: computeMainAngle(this.key, pts) as number }
     const angles: Record<string, number> = {}
     for (const name of Object.keys(raw)) {
-      const win = [...(this.recent[name] ?? []), raw[name]].slice(-MEDIAN_WINDOW)
+      const win = [...(this.recent[name] ?? []), raw[name]].slice(-this.T.MEDIAN_WINDOW)
       this.recent[name] = win
       angles[name] = median(win) as number
     }
@@ -309,13 +308,18 @@ export class RepTracker {
       if (a > cfg.top) {
         if (!this.armed || a > this.topPeak) this.leadFrame = frame
         this.topPeak = this.armed ? Math.max(this.topPeak, a) : a
+        if (!this.armed) this.topAngles = []
+        this.topAngles.push(a)
+        if (this.topAngles.length > TOP_ANGLES_MAX) this.topAngles.shift()
         this.armed = true
         this.phase = 'top'
-      } else if (this.armed && a < cfg.top - START_DROP) {
-        // 時間の計測は、伸びきり（topPeak − TOP_TOLERANCE 以上）だった最後のフレームから始める
+      } else if (this.armed && a < cfg.top - this.T.START_DROP) {
+        // 時間の計測は、伸びきり（伸びきりの基準 − 許容角 以上）だった最後のフレームから始める
+        const ref = this.topRef()
+        this.tol = this.tolFor()
         this.rep = {
-          startT: this.lookbackStart(this.topPeak - TOP_TOLERANCE, timeMs), minAngle: Infinity, minT: timeMs, startMax: this.topPeak, ranges: {},
-          frames: [], lead: this.leadFrame,
+          startT: this.lookbackStart(ref - this.tol, timeMs), minAngle: Infinity, minT: timeMs, startMax: ref, ranges: {},
+          frames: [], lead: this.leadFrame, ...(this.T.BOTTOM_FIT_MS > 0 ? { pre: this.history.map(h => ({ ...h })) } : {}),
         }
         this.prevAngle = a
         this.updateRep(this.rep, angles, a, timeMs, pts, frame)
@@ -333,17 +337,18 @@ export class RepTracker {
       } else {
         this.updateRep(rep, angles, a, timeMs, pts, frame)
         if (rep.post) {
+          rep.post.angles.push(a)
           if (a > rep.post.peak) rep.post = { ...rep.post, peak: a, peakT: timeMs, peakFrame: frame }
         } else if (a > cfg.top) {
-          rep.post = { crossT: timeMs, peak: a, peakT: timeMs, peakFrame: frame }
+          rep.post = { crossT: timeMs, peak: a, peakT: timeMs, peakFrame: frame, angles: [a] }
         }
         const post = rep.post
         if (post) {
           // 伸びきり（topPeak − TOP_TOLERANCE）に戻った時点を終点にする。戻らないまま
           // 折り返す・時間切れのときは、最も伸びた時点を終点にする
-          const reached = a >= rep.startMax - TOP_TOLERANCE
-          const turned = a < post.peak - TOP_TOLERANCE
-          const timeout = timeMs - post.crossT >= POST_WAIT_MS
+          const reached = a >= rep.startMax - this.tol
+          const turned = a < post.peak - this.tol
+          const timeout = timeMs - post.crossT >= this.T.POST_WAIT_MS
           if (reached || turned || timeout) {
             this.completeRep(rep, reached ? timeMs : post.peakT, timeMs)
           } else {
@@ -376,7 +381,7 @@ export class RepTracker {
   /** 伸びきり待ちのまま、見えないコマ（姿勢なし・主関節が欠け）が続いても、時間切れで最も伸びた時点を終点に確定する */
   private confirmPostOnTimeout(timeMs: number) {
     const rep = this.rep
-    if (rep?.post && timeMs - rep.post.crossT >= POST_WAIT_MS) this.completeRep(rep, rep.post.peakT, timeMs)
+    if (rep?.post && timeMs - rep.post.crossT >= this.T.POST_WAIT_MS) this.completeRep(rep, rep.post.peakT, timeMs)
   }
 
   /** 上の位置を超えたレップを確定する。endT は時間計測の終点、nowT は確定した時刻（cue の表示開始） */
@@ -386,8 +391,22 @@ export class RepTracker {
     this.finishRep(rep, post.peak, endT, nowT)
     this.rep = undefined
     this.topPeak = post.peak
+    this.topAngles = post.angles.slice(-TOP_ANGLES_MAX)
     this.leadFrame = post.peakFrame
     this.phase = 'top'
+  }
+
+  /** 伸びきりの基準：'max'＝区間の最大値（topPeak。今まで）／'p80median'＝区間の角度の上位 20% の中央値 */
+  private topRef(): number {
+    if (this.T.TOP_REF === 'p80median') return p80median(this.topAngles) ?? this.topPeak
+    return this.topPeak
+  }
+
+  /** 伸びきりの許容角：max(TOP_TOLERANCE, TOP_TOL_K × 伸びきりの区間の角度のノイズ SD)。K=0 かコマが足りなければ TOP_TOLERANCE */
+  private tolFor(): number {
+    if (this.T.TOP_TOL_K <= 0) return this.T.TOP_TOLERANCE
+    const sd = noiseSd(this.topAngles)
+    return sd === undefined ? this.T.TOP_TOLERANCE : Math.max(this.T.TOP_TOLERANCE, this.T.TOP_TOL_K * sd)
   }
 
   /** 履歴をさかのぼり、角度が target 以上だった最後のフレームの時刻を返す。無ければ履歴の最古の時刻 */
@@ -404,6 +423,8 @@ export class RepTracker {
     this.side = undefined
     this.armed = false
     this.topPeak = 0
+    this.topAngles = []
+    this.tol = this.T.TOP_TOLERANCE
     this.rep = undefined
     this.prevAngle = undefined
     this.phase = 'idle'
@@ -490,7 +511,7 @@ export class RepTracker {
     }
     const ref = this.refLens()
     if (ref) {
-      const lim = SPIKE_RATIO * Math.min(ref.a, ref.b)
+      const lim = this.T.SPIKE_RATIO * Math.min(ref.a, ref.b)
       for (const j of cfg.joints) {
         const p = pts[j]
         const last = this.last[j]
@@ -498,7 +519,7 @@ export class RepTracker {
         const frames = Math.max(1, (t - last.t) / NOMINAL_FRAME_MS)
         if (Math.hypot(p.x - last.x, p.y - last.y) > lim * frames) {
           const n = (this.rejects[j] ?? 0) + 1
-          if (n < SPIKE_RESYNC) { this.rejects[j] = n; drop(j) } else this.rejects[j] = 0
+          if (n < this.T.SPIKE_RESYNC) { this.rejects[j] = n; drop(j) } else this.rejects[j] = 0
         } else this.rejects[j] = 0
       }
       // 骨が長すぎる
@@ -508,7 +529,7 @@ export class RepTracker {
       const flagged = bones.filter(([u, v, L]) => {
         const pu = pts[u]
         const pv = pts[v]
-        return cfg.joints.includes(u) && cfg.joints.includes(v) && !!pu && !!pv && isOutlierLength(Math.hypot(pu.x - pv.x, pu.y - pv.y), L)
+        return cfg.joints.includes(u) && cfg.joints.includes(v) && !!pu && !!pv && isOutlierLength(Math.hypot(pu.x - pv.x, pu.y - pv.y), L, this.T.OUTLIER_LENGTH_RATIO)
       })
       const shared = (j: Joint) => flagged.filter(([u, v]) => u === j || v === j).length > 1
       for (const [u, v] of flagged) {
@@ -539,12 +560,12 @@ export class RepTracker {
    */
   private pickFrontLeg(pose: Pose, joints: Joint[]): Side | undefined {
     const seen = (side: Side) =>
-      joints.every(j => (pose[SIDE_INDEX[side][j]]?.visibility ?? 0) >= MIN_VISIBILITY)
+      joints.every(j => (pose[SIDE_INDEX[side][j]]?.visibility ?? 0) >= this.T.MIN_VISIBILITY)
     if (!seen('left') || !seen('right')) return undefined
     const nose = pose[LM.nose]
     const ls = pose[LM.leftShoulder]
     const rs = pose[LM.rightShoulder]
-    if (!nose || (nose.visibility ?? 0) < MIN_VISIBILITY || !ls || !rs) return undefined
+    if (!nose || (nose.visibility ?? 0) < this.T.MIN_VISIBILITY || !ls || !rs) return undefined
     const dx = nose.x - (ls.x + rs.x) / 2
     if (Math.abs(dx) < 1e-6) return undefined
     const facing = dx > 0 ? 1 : -1
@@ -581,10 +602,26 @@ export class RepTracker {
   private finishRep(rep: ActiveRep, endAngle: number, endT: number, t: number) {
     const cfg = CONFIG[this.key]
     // 見えなかった関節の補正（短い欠けの補間・奥側での代用。fill.ts）。レップが終わってから計測するので、前後のコマが使える
-    const frames = refineRep(this.key, rep.frames, { lens: this.refLens() })
+    const frames = refineRep(this.key, rep.frames, { lens: this.refLens(), tuning: this.T })
     // 最小角度・可動域外の角度の範囲・最下点の位置は、補正後のコマから出し直す（欠けが最下点にかかると、捨てたままでは浅く出る）
     const fin = statsOf(frames, cfg.main, rep.minT)
     if (fin.minAngle > cfg.top - MIN_MOTION) return // ほとんど動いていない
+
+    // 確定後の決め直し（BOTTOM_FIT_MS > 0 のとき）：最下点は谷の近くの放物線の頂点、開始・終了は整えた系列で伸びきりに戻った点
+    let fitAngle: number | undefined
+    if (this.T.BOTTOM_FIT_MS > 0) {
+      const series = frames.filter(f => f.visible && f.angle !== undefined).map(f => ({ t: f.t, a: f.angle as number }))
+      const fit = fitBottom(series, fin.minT, this.T.BOTTOM_FIT_MS)
+      if (fit) {
+        fin.minAngle = fit.angle
+        fin.minT = fit.t
+        fitAngle = fit.angle
+      }
+      const full = [...(rep.pre ?? []).filter(p => !series.length || p.t < series[0].t), ...series]
+      const bounds = reboundBounds(full, fin.minT, rep.startMax, this.tol)
+      if (bounds.startT !== undefined) rep.startT = bounds.startT
+      if (bounds.endT !== undefined && bounds.endT > fin.minT) endT = bounds.endT
+    }
 
     const maxAngle = Math.max(rep.startMax, endAngle)
     const romDeg = maxAngle - fin.minAngle
@@ -600,8 +637,8 @@ export class RepTracker {
       ? judgeWorldTrust(this.key, this.worldBuf.map(w => ({ world: w })), { side: this.side }).trust
       : undefined
     const meas = measureRep(
-      this.key, frames, { startT: rep.startT, minT: fin.minT, endT }, this.stats, rep.lead,
-      { worldTrust, lift3d: this.lift3dOn ? this.lift3dLens : undefined },
+      this.key, frames, { startT: rep.startT, minT: fin.minT, endT, ...(fitAngle !== undefined ? { bottomAngle: fitAngle } : {}) }, this.stats, rep.lead,
+      { worldTrust, lift3d: this.lift3dOn ? this.lift3dLens : undefined, tuning: this.T },
     )
     const excluded = meas.metrics.placementOk === false
     // 最下点が推定（欠けを補った・代用した・埋められなかった）のレップは、深さを断定できないので、深さ・可動域に関わる減点をしない

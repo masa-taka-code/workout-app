@@ -222,9 +222,10 @@ interface FaultCell {
   matched: number
 }
 
-function faultCells(d: Data): FaultCell[] {
+function faultCells(d: Data, opts: { col?: 'dt' | 'dtP'; sets?: (s: SetRow) => boolean } = {}): FaultCell[] {
   const out: FaultCell[] = []
-  const byEx = groupBy(d.reps, r => r.s.ex)
+  const col = opts.col ?? 'dt'
+  const byEx = groupBy(opts.sets ? d.reps.filter(r => opts.sets!(r.s)) : d.reps, r => r.s.ex)
   for (const [ex, rs] of byEx) {
     const codes = codesOf(ex as Ex)
     codes.forEach((code, ci) => {
@@ -232,7 +233,7 @@ function faultCells(d: Data): FaultCell[] {
       for (const r of rs) {
         const lvl = Number(r.lv[ci])
         const jd = r.jd[ci] === '1' ? 1 : 0
-        const dt = r.dt[ci] === '1' ? 1 : 0
+        const dt = r[col][ci] === '1' ? 1 : 0
         n[lvl][jd][dt]++
       }
       out.push({ ex: ex as Ex, code, n, matched: rs.length })
@@ -279,6 +280,36 @@ export function faultSections(d: Data): Section[] {
       ]),
     },
   ]
+  // g2：安全に関わる崩れのサンプル数（真のラベル別・判定の対象別）と、自然な分布のセットだけの表
+  const sc = cells.filter(c => SAFETY_CODES.includes(c.code))
+  out.push({
+    id: 'safety-counts', title: '安全に関わる崩れのサンプル数（レップ。ラベル別。括弧内は判定の対象になった数）',
+    note: '強制で入れたセット（boosted）を含む全セットの数。目標は「はっきり」「なし」とも 300 レップ以上（真のレップの数。アプリが数えられなかったレップも含む）。knee-valgus は正面のセルでアプリがレップを数えられないので、数えたレップ・判定の対象は 0 になる。',
+    headers: ['種目', 'code', 'なし(真のレップ)', 'はっきり(真のレップ)', 'なし(数えたレップ)', 'はっきり(数えたレップ)', 'なし(判定の対象)', 'はっきり(判定の対象)'],
+    rows: sc.map(c => {
+      const n = (l: FaultLevel) => c.n[levelIdx(l)].reduce((a, b) => a + b[0] + b[1], 0)
+      const ci = codesOf(c.ex).indexOf(c.code)
+      const tr = (l: FaultLevel) => d.sets.filter(s => s.ex === c.ex).reduce((a, s) => a + Number((s.truthLv ?? '').split(';')[ci]?.split(',')[levelIdx(l)] ?? 0), 0)
+      return [c.ex, c.code, tr('none'), tr('clear'), n('none'), n('clear'), judgedN(c, 'none'), judgedN(c, 'clear')]
+    }),
+  })
+  const nat = faultCells(d, { sets: s => s.boosted === 0 }).filter(c => SAFETY_CODES.includes(c.code))
+  out.push({
+    id: 'faults-safety-natural', title: '安全に関わる崩れ（自然な分布のセットだけ。強制で入れたセットを除く）',
+    note: '強制で入れたセットを除いた表。適合率は、実際の発生の割合に近い値（強制で入れた分で水増しされない）。',
+    headers: [...FAULT_HEADERS, 'はっきりの見逃し数', 'なし・軽いの誤検出率'],
+    rows: nat.map(c => [
+      ...faultRow(c), judgedN(c, 'clear') - detN(c, 'clear'),
+      pct(detN(c, 'none') + detN(c, 'mild'), judgedN(c, 'none') + judgedN(c, 'mild')),
+    ]),
+  })
+  // g2：自分の基準を渡したときの検出（基準が作れたセットだけ。同じセットの基準なしと並べる）
+  const hb = (s: SetRow) => s.hasBase === 1
+  const personalNote = '同じ人の基準セット（崩れなし 5 レップ）から自分の基準を作り、本番のセットに渡した。基準が作れたセット（hasBase=1）だけを、基準なし（上の表と同じ判定）と基準ありで並べる。'
+  const noB = faultCells(d, { col: 'dt', sets: hb })
+  const withB = faultCells(d, { col: 'dtP', sets: hb })
+  out.push({ id: 'faults-base-without', title: '崩れの検出：基準なし（基準が作れたセットだけ）', note: personalNote, headers: FAULT_HEADERS, rows: noB.filter(c => !SAFETY_CODES.includes(c.code)).map(faultRow) })
+  out.push({ id: 'faults-base-with', title: '崩れの検出：基準あり（自分の基準を渡した）', note: personalNote, headers: FAULT_HEADERS, rows: withB.filter(c => !SAFETY_CODES.includes(c.code)).map(faultRow) })
   return out
 }
 
@@ -337,6 +368,39 @@ export function placementSections(d: Data): Section[] {
     note: '正常＝world に崩れ（flat・noisy・flip）が無いセット。真陽性率＝正常なセットで信用した割合、偽陽性率＝崩れたセットで信用した割合。',
     headers: ['', 'セット数', '信用した割合'],
     rows: [['world 正常', okSets.length, pct(okSets.filter(s => s.worldTrust === 1).length, okSets.length)], ['world 崩れ', badSets.length, pct(badSets.filter(s => s.worldTrust === 1).length, badSets.length)]],
+  })
+  // g2：world の崩れの種類別（flip は z の符号反転。アプリは |Δz| か符号の組だけを使うので無害のはず）
+  const wrows: (string | number)[][] = []
+  for (const k of ['none', 'flat', 'noisy', 'flip']) {
+    const ss = d.sets.filter(s => (s.worldFault ?? (s.worldOk ? 'none' : 'unknown')) === k)
+    if (ss.length) wrows.push([k, ss.length, pct(ss.filter(s => s.worldTrust === 1).length, ss.length)])
+  }
+  out.push({
+    id: 'world-kind', title: 'worldTrust：world の崩れの種類別',
+    note: 'flat＝z が 0 に潰れる、noisy＝z のノイズが大きい、flip＝z の符号が反転（アプリの使い方では無害：φ は |Δz|、lift3d は 2 つの骨の Δz の符号の組、world.ts の長さ・平坦の判定は符号に依らない）。「信用した割合」は none・flip で高いのが正しく、flat・noisy で低いのが正しい。worldTrust の偽陽性率は flat・noisy だけで見る。',
+    headers: ['崩れの種類', 'セット数', '信用した割合'], rows: wrows,
+  })
+  // g2：置き場所の見逃し（真 ng → ok）の理由別
+  const missed = d.sets.filter(s => s.plTruth === 'ng' && s.plJudged === 'ok')
+  const ngReasons = (s: SetRow) => (s.plWhy ?? '-').split('+').filter(x => x.endsWith(':ng')).map(x => x.replace(':ng', ''))
+  const reasonKeys = ['frame', 'far', 'view', 'tilt', 'hidden']
+  const rrows: (string | number)[][] = []
+  for (const k of reasonKeys) {
+    const all = d.sets.filter(s => s.plTruth === 'ng' && ngReasons(s).includes(k))
+    const only = all.filter(s => ngReasons(s).length === 1)
+    const miss = all.filter(s => s.plJudged === 'ok')
+    const missOnly = only.filter(s => s.plJudged === 'ok')
+    rrows.push([k, all.length, only.length, miss.length, pct(miss.length, all.length), missOnly.length, pct(missOnly.length, only.length)])
+  }
+  out.push({
+    id: 'placement-miss', title: '置き場所の見逃し（真 ng → アプリ ok）の理由別',
+    note: `真の ng を決めた理由（その理由を含む）ごとの、アプリの見逃し。「単独」＝ ng の理由がその 1 つだけのセット。全体の見逃し ${missed.length} 件。向きの ng（view）は φ の判定がずれる可能性、枠・距離は生成器の真値の定義（ノイズなしの立位）とアプリの窓の判定の差。`,
+    headers: ['真の ng の理由', 'セット数', 'うち単独', '見逃し', '見逃し率', '単独の見逃し', '単独の見逃し率'], rows: rrows,
+  })
+  const byPhi = groupBy(missed, s => s.phiBand)
+  out.push({
+    id: 'placement-miss-phi', title: '置き場所の見逃しの φ の帯',
+    headers: ['φ の帯', '見逃し数'], rows: sortedKeys(byPhi, bandOrder).map(k => [k, byPhi.get(k)!.length]),
   })
   return out
 }

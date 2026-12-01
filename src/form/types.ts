@@ -362,6 +362,8 @@ export interface FormContext {
   tiltUnknown?: boolean
   /** 開始前の立位から取った基準値（要約に保存する） */
   standing?: StandingSnapshot
+  /** 調整の対象の定数の差し替え（合成ベンチ用。tuning.ts。保存しない・要約に入れない） */
+  tuning?: Partial<import('./tuning').FormTuning>
 }
 
 // ---------------------------------------------------------------------------

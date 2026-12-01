@@ -35,7 +35,7 @@ import type { Ex, GenMode, JointName, Joints3D, RepParams, SideLabel, Smoothing 
 import { RAD } from './vec'
 
 /** 生成器のバージョン。模型・分布を変えたら必ず変える（変えたら、調整前後の比較はやり直し） */
-export const GENERATOR_VERSION = 'g1'
+export const GENERATOR_VERSION = 'g2'
 
 export interface SeedParts {
   ns: string
@@ -169,6 +169,8 @@ export interface SceneV2 {
     /** 真横（lateral は正面）基準でなく、アプリの定義の φ（0＝真横、90＝正面） */
     phiTrue: number
     worldOk: boolean
+    /** g2：安全に関わる崩れを強制で入れたセットか */
+    boosted: boolean
   }
   factors: Factors
   strata: {
@@ -297,6 +299,7 @@ export function makeSceneV2(spec: SceneSpec): SceneV2 {
   const rNoise = stream(seed, 'noise')
   const rOcc = stream(seed, 'occ')
   const rFault = stream(seed, 'faults')
+  const rBoost = stream(seed, 'boost')
 
   const body = makeBody(rBody, mode)
   const style = drawStyle(ex, rBody, mode)
@@ -322,7 +325,7 @@ export function makeSceneV2(spec: SceneSpec): SceneV2 {
     return { idx: i, top, min, eccS: t.eccS, conS: t.conS, holdBottom: t.holdBottom, holdTop: t.holdTop, f: {} }
   })
   const front = foldYaw(yawDeg) >= 65
-  const faultPlan = spec.noFaults ? { items: [] } : planFaults(rFault, ex, F.nReps, mode, front)
+  const faultPlan: { items: ReturnType<typeof planFaults>['items']; boosted?: boolean } = spec.noFaults ? { items: [] } : planFaults(rFault, ex, F.nReps, mode, front, rBoost)
   applyFaults(reps, faultPlan, ex)
   for (const rp of reps) rp.min = clamp(rp.min, 15, rp.top - 25)
 
@@ -471,7 +474,7 @@ export function makeSceneV2(spec: SceneSpec): SceneV2 {
   const heightBand = body.H < 1.65 ? 'short' : body.H < 1.8 ? 'mid' : 'tall'
   return {
     version: GENERATOR_VERSION, ex, mode, seed, frames, aspect: F.aspect, fps, nearSide: F.nearSide, mainSide, leadS: plan.leadS,
-    truth: { reps: truthReps, placement, phiTrue, worldOk: F.worldFault === 'none' },
+    truth: { reps: truthReps, placement, phiTrue, worldOk: F.worldFault === 'none', boosted: faultPlan.boosted ?? false },
     factors: F,
     strata: { phiBand, noiseBand, occluded: occFrames / n > 0.05, swapped: rend.events.swaps > 0, heightBand },
     events: { ...rend.events, droppedFrames: dropped },
