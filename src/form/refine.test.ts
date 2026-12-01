@@ -355,7 +355,8 @@ describe('推定の扱い（analysis.ts・baseline.ts）', () => {
     expect(r.notes).toContain('関節が一時的に見えなかった回：2回目、4回目（前後から補いました）')
     expect(r.notes?.some(n => n.startsWith('手前の関節が長く見えず、奥側で代用した回：3回目'))).toBe(true)
     expect(r.notes?.some(n => n.startsWith('最下点が見えなかった回：4回目'))).toBe(true)
-    expect(analyzeSet([rep(1, {}), rep(2, {})], ctx('squat')).notes).toBeUndefined()
+    // 何も補っていなければ、補正の注記は付かない（squat には「膝の内側は真横では判定していない」の注記だけが常に付く）
+    expect(analyzeSet([rep(1, {}), rep(2, {})], ctx('squat')).notes).toEqual(['膝が内側に入るかは、真横の撮影では判定していません'])
     expect(analyzeSet([rep(1, { worldTrust: false })], ctx('squat')).notes?.some(n => n.includes('速度'))).toBe(true)
   })
 

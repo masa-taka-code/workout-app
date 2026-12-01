@@ -18,7 +18,25 @@ export function conditionWord(confidence: number): string {
 
 /** 信頼度 0.6 未満、または撮影条件が悪かった（placementOk=false）レップは参考値 */
 export function isReferenceRep(rep: RepResult): boolean {
-  return rep.metrics !== undefined && (rep.metrics.confidence < 0.6 || rep.metrics.placementOk === false)
+  return !rep.countOnly && rep.metrics !== undefined && (rep.metrics.confidence < 0.6 || rep.metrics.placementOk === false)
+}
+
+/** 回数のみ（関節が隠れていて角度を出せなかった）レップの番号。表では角度・点を「—」にする */
+export function countOnlyReps(reps: RepResult[]): number[] {
+  return reps.filter(r => r.countOnly).map(r => r.index)
+}
+
+/**
+ * レップ表の「深さ」に出す文字。回数のみのレップは「—」。バーの高さで数えたレップ（肘の 2D の角度は真横から外れると小さく出る）は、
+ * 試験的な 3D の肘の角度があるときだけその値、無ければ「—」。それ以外は最下点の主関節の角度。
+ */
+export function depthText(rep: RepResult): string {
+  if (rep.countOnly) return '—'
+  if (rep.metrics?.barCounted) {
+    const a3 = rep.metrics.angle3dBottom
+    return a3 === undefined ? '—' : `${Math.round(a3)}°`
+  }
+  return `${Math.round(rep.minAngle)}°`
 }
 
 /** 撮影条件が悪かったレップの番号（回数には数えるが、減点・崩れの判定から外した回） */

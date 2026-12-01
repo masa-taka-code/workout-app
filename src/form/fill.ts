@@ -242,6 +242,10 @@ export interface RefineOptions {
   lens?: { a: number; b: number }
   /** 調整の対象の定数の差し替え（tuning.ts）。無ければ既定値 */
   tuning?: Partial<FormTuning>
+  /** 主関節の扱いを差し替える（バーの高さで数える bench・pulldown は ['shoulder','wrist']）。無ければ MAIN_JOINTS */
+  mainJoints?: Joint[]
+  /** コマの擬似角度（frame.angle）を、点の位置から出す関数（バーの高さで数えるとき）。指定すると、主関節の角度の代わりにこれを使う（肘の角度 angles.elbow は変えない） */
+  drive?: (pts: Partial<Record<Joint, Landmark>>) => number | undefined
 }
 
 const medianNum = (xs: number[]): number | undefined => {
@@ -264,7 +268,8 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
   const T = resolveTuning(opts.tuning)
   if (key === 'lateral' || frames.length < 3) return frames
   const joints = CONFIG[key].joints
-  const main = MAIN_JOINTS[key]
+  const main = opts.mainJoints ?? MAIN_JOINTS[key]
+  const drive = opts.drive
   const n = frames.length
   // このレップで使った側（いちばん多い側）
   const cnt = { left: 0, right: 0 }
@@ -298,11 +303,13 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
     }
   }
 
+  // 補間の最大のコマ数：既定の長さ（200ms）より長くするときは、コマ数も比例して増やす（60fps で 6 コマに頭打ちにならないように）
+  const maxFill = T.FILL_MAX_MS > DEFAULT_TUNING.FILL_MAX_MS ? Math.ceil((T.FILL_MAX_FRAMES * T.FILL_MAX_MS) / DEFAULT_TUNING.FILL_MAX_MS) : T.FILL_MAX_FRAMES
   // 2. 関節ごとに補間（x と y は同じ欠けなので、同じコマが埋まる）
   const filled: Record<string, { x: (number | undefined)[]; y: (number | undefined)[]; source: GapSource[] }> = {}
   for (const j of joints) {
-    const fx = fillGaps(pos[j].map(p => p?.x), times, { maxFrames: T.FILL_MAX_FRAMES, maxMs: T.FILL_MAX_MS })
-    const fy = fillGaps(pos[j].map(p => p?.y), times, { maxFrames: T.FILL_MAX_FRAMES, maxMs: T.FILL_MAX_MS })
+    const fx = fillGaps(pos[j].map(p => p?.x), times, { maxFrames: maxFill, maxMs: T.FILL_MAX_MS })
+    const fy = fillGaps(pos[j].map(p => p?.y), times, { maxFrames: maxFill, maxMs: T.FILL_MAX_MS })
     filled[j] = { x: fx.values, y: fy.values, source: fx.source.map((sx, i) => (sx === 'interpolated' && fy.source[i] === 'interpolated' ? 'interpolated' : sx === 'measured' ? 'measured' : 'missing')) }
   }
 
@@ -357,7 +364,15 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
     const mainOk = main.every(j => !!pts[j])
     let angle: number | undefined
     let angles: Record<string, number> | undefined
-    if (mainOk) {
+    if (mainOk && drive) {
+      // バーの高さで数えるとき：肘の角度は記録用に出せれば出し、数える信号はバーの高さ
+      if (joints.every(j => !!pts[j])) angles = computeAngles(key, pts as Record<Joint, Landmark>, pose)
+      else {
+        const e = computeMainAngle(key, pts)
+        if (e !== undefined) angles = { [CONFIG[key].main]: e }
+      }
+      angle = drive(pts)
+    } else if (mainOk) {
       if (joints.every(j => !!pts[j])) {
         angles = computeAngles(key, pts as Record<Joint, Landmark>, pose)
         angle = angles[CONFIG[key].main]
@@ -392,12 +407,12 @@ export function refineRep(key: FormExerciseKey, frames: MeasureFrame[], opts: Re
   if (!changed) return frames
   // 補ったコマは生の角度（RepTracker の中央値フィルタを通っていない）なので、主関節の角度を出し直し、前後 1 コマを含む 3 コマの中央値にそろえる。
   // そうしないと、補ったコマのノイズが最小角度（最下点）に直接出て、実測のコマより深く出る
-  const rawAng = out.map(f => (f.visible ? computeMainAngle(key, f.pts ?? {}) : undefined))
+  const rawAng = out.map(f => (f.visible ? (drive ? drive(f.pts ?? {}) : computeMainAngle(key, f.pts ?? {})) : undefined))
   const mainName = CONFIG[key].main
   return out.map((f, i) => {
     if (!f.visible) return f
     const win = [rawAng[i - 1], rawAng[i], rawAng[i + 1]].filter((v): v is number => v !== undefined)
     const m = medianNum(win)
-    return m === undefined ? f : { ...f, angle: m, angles: { ...f.angles, [mainName]: m } }
+    return m === undefined ? f : { ...f, angle: m, ...(drive ? {} : { angles: { ...f.angles, [mainName]: m } }) }
   })
 }

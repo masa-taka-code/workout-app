@@ -18,9 +18,14 @@ describe('resolveTuning', () => {
     expect(DEFAULT_TUNING.TOP_REF).toBe('max')
     expect(DEFAULT_TUNING.TOP_TOL_K).toBe(0)
   })
+  it('後半の項目の既定は「今の動作」と同じ（オフ）。採用したものだけ既定を変える', () => {
+    const d = DEFAULT_TUNING
+    expect([d.STABILITY_FOREARM, d.BAR_COUNT, d.MIRROR_LIVE, d.FALLBACK_COUNT].every(v => typeof v === 'boolean')).toBe(true)
+    expect([d.HEEL_HOLD_MS, d.HEEL_Z, d.HIP_HOLD_MS, d.HIP_Z].every(v => typeof v === 'number')).toBe(true)
+  })
   it('臨床上の境目の値は含まない', () => {
     const keys = Object.keys(DEFAULT_TUNING)
-    expect(keys.some(k => /SHALLOW|LEAN|HEEL|HIP_RISE|VALGUS|TH\b/.test(k))).toBe(false)
+    expect(keys.some(k => /SHALLOW|LEAN|HEEL_LIFT|HIP_RISE|VALGUS|TH\b/.test(k))).toBe(false)
   })
 })
 

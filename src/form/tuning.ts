@@ -65,6 +65,23 @@ export interface FormTuning {
   TOP_REF: TopRef
   /** 許容角をノイズに比例させる係数：tol = max(TOP_TOLERANCE, TOP_TOL_K × 伸びきりの区間の角度のノイズ SD)。0 なら TOP_TOLERANCE のまま */
   TOP_TOL_K: number
+  // --- 後半（bench・pulldown の計測方法、heel-lift・hip-rise、隠れでの数え）。既定はすべて「今の動作」と同じ（オフ）---
+  /** bench・pulldown：信頼度の体節長の安定度を前腕だけで見る（上腕は奥行きで縮むので推定の失敗と見なさない）。false なら上腕・前腕の両方 */
+  STABILITY_FOREARM: boolean
+  /** bench・pulldown：数えと深さを、バーの高さ（肩から手首の縦距離 ÷ 伸びきりの値）で測る。false なら肘の角度 */
+  BAR_COUNT: boolean
+  /** heel-lift：かかとの上昇が「この時間（ミリ秒）続いた量」だけを数える。0 なら従来（最大値） */
+  HEEL_HOLD_MS: number
+  /** heel-lift：しきい値の下限を Z × 立位で推定したゆれ（SD）にする。0 なら一般のしきい値だけ */
+  HEEL_Z: number
+  /** hip-rise：腰の上昇が「この時間（ミリ秒）続いた量」だけを数える。0 なら従来（最大値） */
+  HIP_HOLD_MS: number
+  /** hip-rise：しきい値の下限を Z × 最下点付近のゆれ（SD）にする。0 なら一般のしきい値だけ */
+  HIP_Z: number
+  /** 手前の主関節が見えないコマで、奥側で角度を出して数えを続ける（MIRROR_KEYS の種目だけ） */
+  MIRROR_LIVE: boolean
+  /** 主関節が見えないコマで、代わりの信号（腰の高さ・体幹の傾き・バーの高さ）から数えを続ける。角度を出せないレップは「回数のみ」 */
+  FALLBACK_COUNT: boolean
 }
 
 export const DEFAULT_TUNING: Readonly<FormTuning> = Object.freeze({
@@ -90,6 +107,14 @@ export const DEFAULT_TUNING: Readonly<FormTuning> = Object.freeze({
   BOTTOM_FIT_MS: 200,
   TOP_REF: 'max',
   TOP_TOL_K: 0,
+  STABILITY_FOREARM: false,
+  BAR_COUNT: false,
+  HEEL_HOLD_MS: 250,
+  HEEL_Z: 4,
+  HIP_HOLD_MS: 0,
+  HIP_Z: 0,
+  MIRROR_LIVE: false,
+  FALLBACK_COUNT: false,
 })
 
 /** 既定値に、差し替えを重ねる（undefined の項目は既定のまま） */

@@ -9,11 +9,12 @@ import type {
 import { CONFIG, MAIN_JOINTS, SIDE_INDEX, computeAngles, computeMainAngle, formIssues, isLegKey, makeIssue } from './rules'
 import type { Joint, RepStats, Side } from './rules'
 import { LM } from './types'
-import { isAngleOutOfRange, isOutlierLength, refineRep } from './fill'
+import { tiltFromVertical } from './geometry'
+import { MIRROR_KEYS, isAngleOutOfRange, isOutlierLength, refineRep } from './fill'
 import { fitBottom, noiseSd, p80median, reboundBounds } from './bottom'
 import { resolveTuning } from './tuning'
 import type { FormTuning } from './tuning'
-import { makeFrame, measureRep, median } from './measure'
+import { barHeightRaw, isBarKey, makeFrame, measureRep, median } from './measure'
 import type { MeasureFrame, SetStats } from './measure'
 import type { PlacementLevel } from './placement'
 import { correctTilt, needsTiltCorrection } from './tilt'
@@ -28,8 +29,25 @@ const SIDE_SWITCH_MARGIN = 0.1
 const HISTORY_MS = 3000
 /** 設計値・暫定：伸びきりの区間の角度を、基準・ノイズの推定のために残す最大のコマ数 */
 const TOP_ANGLES_MAX = 90
+/** バーの高さで数えるとき、数えに必要な関節（肘は無くてもバーの高さは出せる） */
+const BAR_JOINTS: Joint[] = ['shoulder', 'wrist']
+/** 設計値・暫定：代わりの信号から擬似角度を出すときの、回帰に使う（信号, 主角度）の組の最小数と、相関の下限 */
+const FALLBACK_MIN_PAIRS = 10
+const FALLBACK_MIN_CORR = 0.8
+/** 設計値・暫定：数えを続けたレップの最下点の前後このミリ秒以内に角度のコマ（補間を含む）が無ければ「回数のみ」 */
+const FALLBACK_COVER_MS = 100
+/** 設計値・暫定：奥側で代用するときの、手前−奥の角度の差を取る直近の長さ（ミリ秒） */
+const SIDE_DIFF_MS = 500
+/** 設計値・暫定：バーの高さの基準（伸びきりの値、画面の高さを 1 とした長さ）がこれ以下なら、基準が出せないとして数えない */
+const BAR_REF_MIN = 0.02
+/** バーの高さの擬似角度（180 × 高さ ÷ 伸びきりの値）。肘の角度と同じ尺度で、種目の top（bench 155°≒高さ 0.86、pulldown 130°≒0.72）をそのまま使える */
+export function barDrive(h: number, ref: number): number {
+  return 180 * Math.min(1.3, Math.max(-0.3, h / ref))
+}
 const MIN_MOTION = 30
 const MAX_REP_MS = 8000
+/** 設計値・暫定：heel-lift の基準に残す、伸びきりの区間のコマ数（30fps で約 1 秒） */
+const TOP_FRAMES_MAX = 30
 const CUE_MS = 2000
 const SHORT_ROM_RATIO = 0.9
 const ROM_DROP_RATIO = 0.85
@@ -137,6 +155,10 @@ interface ActiveRep {
   post?: { crossT: number; peak: number; peakT: number; peakFrame: MeasureFrame; angles: number[] }
   /** レップ開始時点の直近の角度の履歴（開始の決め直し用。BOTTOM_FIT_MS > 0 のときだけ使う） */
   pre?: { t: number; a: number }[]
+  /** 開始前の伸びきりの区間のコマ（heel-lift の基準。HEEL_HOLD_MS・HEEL_Z のとき measureRep に渡す） */
+  topFrames?: MeasureFrame[]
+  /** 代わりの信号（FALLBACK_COUNT）で数えたコマの数と、その擬似角度の最小（時刻つき） */
+  fb?: { n: number; minA: number; minT: number }
 }
 
 const round = (v: number, digits: number): number => {
@@ -201,6 +223,17 @@ export class RepTracker {
 
   /** 調整の対象の定数（tuning.ts。差し替えなければ既定値）。コンストラクタで 1 回だけ作る */
   private readonly T: FormTuning
+  /** バーの高さで数えるか（BAR_COUNT かつ bench・pulldown） */
+  private readonly barMode: boolean
+  /** バーの高さの生の値の履歴と、伸びきりの値（基準）のキャッシュ */
+  private barSamples: number[] = []
+  private barRefCache?: number
+  private barRefN = 0
+  /** 代わりの信号と主角度の組（回帰用。種類ごと）と、手前−奥の主角度の差（奥側で代用するとき） */
+  private altBuf = new Map<string, { t: number; s: number; a: number }[]>()
+  private sideDiff: { t: number; d: number }[] = []
+  /** 今の伸びきりの区間のコマ（最大 30）。heel-lift の基準に使う */
+  private topFrames: MeasureFrame[] = []
   /** 伸びきりの許容角（度）。TOP_TOL_K があれば、伸びきりの区間の角度のノイズに比例させる（レップの開始のたびに tolFor で更新） */
   private tol: number
 
@@ -209,6 +242,7 @@ export class RepTracker {
     this.baseline = baseline
     this.T = resolveTuning(tuning)
     this.tol = this.T.TOP_TOLERANCE
+    this.barMode = this.T.BAR_COUNT && isBarKey(key)
   }
 
   /**
@@ -266,52 +300,91 @@ export class RepTracker {
     if (this.flagOutliers(pts, src, timeMs)) {
       if (++this.flagStreak >= this.T.OUTLIER_STREAK_RESET) this.resetRef()
     } else this.flagStreak = 0
-    // 回数を数えるのは、主関節の 3 点が揃っているコマだけ（それ以外のコマは、レップの終わりの補正のために残す）
-    if (!MAIN_JOINTS[this.key].every(j => src[j] === 'measured')) {
+    // 回数を数えるのは、主関節の 3 点が揃っているコマだけ（それ以外のコマは、レップの終わりの補正のために残す）。次の場合は数えを続ける：
+    //  - BAR_COUNT（bench・pulldown）：数える信号はバーの高さ。肩と手首が見えれば数える（肘は無くてもよい）
+    //  - MIRROR_LIVE：手前の主関節が見えず、奥側の主関節が見えるコマ（直前の手前−奥の差を足して角度を合わせる）
+    //  - FALLBACK_COUNT：主関節が見えないコマ（代わりの信号から擬似角度を出して、レップの進み具合だけを追う。角度としては使わない）
+    const barA = this.barMode ? this.barPseudo(pts, src) : undefined
+    let mainOk = this.barMode ? barA !== undefined : MAIN_JOINTS[this.key].every(j => src[j] === 'measured')
+    let angleOffset = 0
+    if (!mainOk && !this.barMode && this.T.MIRROR_LIVE && MIRROR_KEYS.includes(this.key)) {
+      const farIdx = SIDE_INDEX[side === 'left' ? 'right' : 'left']
+      const mj = MAIN_JOINTS[this.key]
+      const off = this.sideDiffMedian()
+      if (off !== undefined && mj.every(j => (pose[farIdx[j]]?.visibility ?? 0) >= this.T.MIN_VISIBILITY)) {
+        for (const j of mj) { pts[j] = pose[farIdx[j]]; src[j] = 'mirrored' }
+        mainOk = true
+        angleOffset = off
+      }
+    }
+    const fb = !mainOk && this.T.FALLBACK_COUNT && !this.barMode ? this.fallbackAngle(pts, timeMs) : undefined
+    if (!mainOk && fb === undefined) {
       this.gap = true
       this.rep?.frames.push({ t: timeMs, visible: false, side, pose, world, pts, src, placement: opts.placement })
       this.confirmPostOnTimeout(timeMs)
       return this.result(false, {}, timeMs)
     }
-    const prevSide = this.side
-    this.side = side
-    // 使う側が変わったら別の関節の角度なので、中央値の窓を捨てる。欠けのあとも、古い値が混ざらないよう捨てる
-    if ((prevSide && prevSide !== side) || this.gap) this.recent = {}
-    this.gap = false
+    const isFb = !mainOk
+    let angles: Record<string, number> = {}
+    let a: number
+    let frame: MeasureFrame
+    if (isFb) {
+      // 代わりの信号で数えるコマ：角度は出さない（visible=false）。次の実測のコマは、中央値の窓を捨てて始める
+      a = fb as number
+      this.gap = true
+      frame = { t: timeMs, visible: false, side, pose, world, pts, src, placement: opts.placement, fb: a }
+    } else {
+      const prevSide = this.side
+      this.side = side
+      // 使う側が変わったら別の関節の角度なので、中央値の窓を捨てる。欠けのあとも、古い値が混ざらないよう捨てる
+      if ((prevSide && prevSide !== side) || this.gap) this.recent = {}
+      this.gap = false
 
-    const full = joints.every(j => src[j] === 'measured')
-    const raw = full
-      ? computeAngles(this.key, pts as Record<Joint, Landmark>, pose)
-      : { [cfg.main]: computeMainAngle(this.key, pts) as number }
-    const angles: Record<string, number> = {}
-    for (const name of Object.keys(raw)) {
-      const win = [...(this.recent[name] ?? []), raw[name]].slice(-this.T.MEDIAN_WINDOW)
-      this.recent[name] = win
-      angles[name] = median(win) as number
+      const full = cfg.joints.every(j => src[j] === 'measured')
+      const mainMeasured = MAIN_JOINTS[this.key].every(j => src[j] === 'measured' || src[j] === 'mirrored')
+      const raw: Record<string, number> = mainMeasured
+        ? (full
+          ? computeAngles(this.key, pts as Record<Joint, Landmark>, pose)
+          : { [cfg.main]: computeMainAngle(this.key, pts) as number })
+        : {}
+      if (angleOffset !== 0 && raw[cfg.main] !== undefined) raw[cfg.main] += angleOffset
+      for (const name of Object.keys(raw)) {
+        const win = [...(this.recent[name] ?? []), raw[name]].slice(-this.T.MEDIAN_WINDOW)
+        this.recent[name] = win
+        angles[name] = median(win) as number
+      }
+      if (this.barMode) {
+        const win = [...(this.recent.bar ?? []), barA as number].slice(-this.T.MEDIAN_WINDOW)
+        this.recent.bar = win
+        angles.bar = median(win) as number
+        a = angles.bar
+      } else a = angles[cfg.main]
+      this.recordSideAndAlt(pose, side, pts, src, raw[cfg.main], timeMs, angleOffset !== 0)
+      frame = makeFrame(this.key, { t: timeMs, side, pts, pose, world, angle: a, angles, placement: opts.placement, src })
+      if (frame.segA !== undefined && frame.segB !== undefined) {
+        this.stats.segA.push(frame.segA)
+        this.stats.segB.push(frame.segB)
+        this.refSamples.a.push(frame.segA)
+        this.refSamples.b.push(frame.segB)
+      }
+      if (frame.worldLen !== undefined) this.stats.worldLen.push(frame.worldLen)
+      this.history.push({ t: timeMs, a })
+      while (this.history.length > 1 && timeMs - this.history[0].t > HISTORY_MS) this.history.shift()
     }
-
-    const a = angles[cfg.main]
-    const frame = makeFrame(this.key, { t: timeMs, side, pts, pose, world, angle: a, angles, placement: opts.placement, src })
-    if (frame.segA !== undefined && frame.segB !== undefined) {
-      this.stats.segA.push(frame.segA)
-      this.stats.segB.push(frame.segB)
-      this.refSamples.a.push(frame.segA)
-      this.refSamples.b.push(frame.segB)
-    }
-    if (frame.worldLen !== undefined) this.stats.worldLen.push(frame.worldLen)
     let liveCue: string | undefined
-
-    this.history.push({ t: timeMs, a })
-    while (this.history.length > 1 && timeMs - this.history[0].t > HISTORY_MS) this.history.shift()
 
     if (!this.rep) {
       if (a > cfg.top) {
-        if (!this.armed || a > this.topPeak) this.leadFrame = frame
-        this.topPeak = this.armed ? Math.max(this.topPeak, a) : a
-        if (!this.armed) this.topAngles = []
-        this.topAngles.push(a)
-        if (this.topAngles.length > TOP_ANGLES_MAX) this.topAngles.shift()
-        this.armed = true
+        if (!isFb) {
+          if (!this.armed || a > this.topPeak) this.leadFrame = frame
+          this.topPeak = this.armed ? Math.max(this.topPeak, a) : a
+          if (!this.armed) { this.topAngles = []; this.topFrames = [] }
+          this.topAngles.push(a)
+          if (this.topAngles.length > TOP_ANGLES_MAX) this.topAngles.shift()
+          this.topFrames.push(frame)
+          if (this.topFrames.length > TOP_FRAMES_MAX) this.topFrames.shift()
+          this.armed = true
+        }
         this.phase = 'top'
       } else if (this.armed && a < cfg.top - this.T.START_DROP) {
         // 時間の計測は、伸びきり（伸びきりの基準 − 許容角 以上）だった最後のフレームから始める
@@ -320,6 +393,7 @@ export class RepTracker {
         this.rep = {
           startT: this.lookbackStart(ref - this.tol, timeMs), minAngle: Infinity, minT: timeMs, startMax: ref, ranges: {},
           frames: [], lead: this.leadFrame, ...(this.T.BOTTOM_FIT_MS > 0 ? { pre: this.history.map(h => ({ ...h })) } : {}),
+          ...(this.T.HEEL_HOLD_MS > 0 || this.T.HEEL_Z > 0 ? { topFrames: [...this.topFrames] } : {}),
         }
         this.prevAngle = a
         this.updateRep(this.rep, angles, a, timeMs, pts, frame)
@@ -365,7 +439,7 @@ export class RepTracker {
     }
 
     if (this.key === 'squat' && this.rep && (angles.torso ?? 0) > 55) liveCue = LEAN_CUE
-    return this.result(true, angles, timeMs, liveCue)
+    return this.result(!isFb, angles, timeMs, liveCue)
   }
 
   /**
@@ -392,7 +466,9 @@ export class RepTracker {
     this.rep = undefined
     this.topPeak = post.peak
     this.topAngles = post.angles.slice(-TOP_ANGLES_MAX)
-    this.leadFrame = post.peakFrame
+    this.topFrames = []
+    // 代わりの信号のコマ（角度の無いコマ）は、次のレップの「開始前の伸びきりのコマ」には使わない
+    if (post.peakFrame.fb === undefined) this.leadFrame = post.peakFrame
     this.phase = 'top'
   }
 
@@ -441,6 +517,111 @@ export class RepTracker {
     this.refCacheN = 0
     this.refSamples = { a: [], b: [] }
     this.flagStreak = 0
+    this.barSamples = []
+    this.barRefCache = undefined
+    this.barRefN = 0
+    this.altBuf = new Map()
+    this.sideDiff = []
+    this.topFrames = []
+  }
+
+
+  // ---- バーの高さで数える（BAR_COUNT：bench・pulldown） ----
+
+  /** バーの高さの基準（伸びきりの値）。最初の 15 コマの中央値と、これまでの上位 10% の中央値の大きい方。コマが足りなければ undefined */
+  private barRef(): number | undefined {
+    const n = this.barSamples.length
+    if (n < 3) return undefined
+    if (this.barRefCache === undefined || n < REF_INITIAL_FRAMES || n - this.barRefN >= REF_UPDATE_EVERY) {
+      const init = median(this.barSamples.slice(0, REF_INITIAL_FRAMES)) as number
+      const top = [...this.barSamples].sort((x, y) => y - x).slice(0, Math.max(1, Math.ceil(n * 0.1)))
+      this.barRefCache = Math.max(init, median(top) as number)
+      this.barRefN = n
+    }
+    return this.barRefCache > BAR_REF_MIN ? this.barRefCache : undefined
+  }
+
+  /** バーの高さの擬似角度（180 × 高さ ÷ 伸びきりの値）。肩・手首が実測でない・基準が出せないときは undefined。高さを履歴に残す */
+  private barPseudo(pts: Partial<Record<Joint, Landmark>>, src: Partial<Record<Joint, JointSource>>): number | undefined {
+    if (BAR_JOINTS.some(j => src[j] !== 'measured')) return undefined
+    const h = barHeightRaw(pts)
+    if (h === undefined || !Number.isFinite(h)) return undefined
+    this.barSamples.push(h)
+    const ref = this.barRef()
+    return ref === undefined ? undefined : barDrive(h, ref)
+  }
+
+  // ---- 奥側での代用・代わりの信号で数える（MIRROR_LIVE・FALLBACK_COUNT） ----
+
+  /** 手前−奥の主角度の差の中央値（両方見えていた直近 SIDE_DIFF_MS の分）。無ければ undefined */
+  private sideDiffMedian(): number | undefined {
+    return this.sideDiff.length ? (median(this.sideDiff.map(x => x.d)) as number) : undefined
+  }
+
+  /** 代わりの信号：種目ごとに、主関節が隠れても見えやすい量（腰の高さ・体幹の傾き・バーの高さ。手首が隠れるときは肘の高さ）。無ければ undefined */
+  private altOf(pts: Partial<Record<Joint, Landmark>>): { kind: string; v: number } | undefined {
+    const { shoulder, elbow, wrist, hip } = pts
+    switch (this.key) {
+      case 'squat': case 'bss':
+        return hip ? { kind: 'hipY', v: hip.y } : undefined
+      case 'rdl':
+        return hip && shoulder ? { kind: 'trunk', v: tiltFromVertical(hip, shoulder) } : undefined
+      case 'ohp': case 'bench': case 'pulldown':
+        if (shoulder && wrist) return { kind: 'barH', v: shoulder.y - wrist.y }
+        if (shoulder && elbow) return { kind: 'elbowH', v: shoulder.y - elbow.y }
+        return undefined
+      default:
+        return undefined // curl・lateral・ohext はプレートの隠れが無い
+    }
+  }
+
+  /** 角度が出せたコマで、奥側との差と、代わりの信号と主角度の組を溜める（MIRROR_LIVE・FALLBACK_COUNT がオンのときだけ） */
+  private recordSideAndAlt(
+    pose: Pose, side: Side, pts: Partial<Record<Joint, Landmark>>, src: Partial<Record<Joint, JointSource>>,
+    rawMain: number | undefined, t: number, mirrored: boolean,
+  ) {
+    if (rawMain === undefined || mirrored) return
+    if (this.T.MIRROR_LIVE && MIRROR_KEYS.includes(this.key)) {
+      const farIdx = SIDE_INDEX[side === 'left' ? 'right' : 'left']
+      const far: Partial<Record<Joint, Landmark>> = {}
+      for (const j of MAIN_JOINTS[this.key]) {
+        const lm = pose[farIdx[j]]
+        if (lm && (lm.visibility ?? 0) >= this.T.MIN_VISIBILITY) far[j] = lm
+      }
+      const fa = MAIN_JOINTS[this.key].every(j => !!far[j]) ? computeMainAngle(this.key, far) : undefined
+      if (fa !== undefined && MAIN_JOINTS[this.key].every(j => src[j] === 'measured')) {
+        this.sideDiff.push({ t, d: rawMain - fa })
+        while (this.sideDiff.length > 1 && t - this.sideDiff[0].t > SIDE_DIFF_MS) this.sideDiff.shift()
+      }
+    }
+    if (this.T.FALLBACK_COUNT) {
+      const alt = this.altOf(pts)
+      if (alt) {
+        const buf = this.altBuf.get(alt.kind) ?? []
+        buf.push({ t, s: alt.v, a: rawMain })
+        while (buf.length > 1 && t - buf[0].t > HISTORY_MS) buf.shift()
+        this.altBuf.set(alt.kind, buf)
+      }
+    }
+  }
+
+  /** 主関節が使えないコマの擬似角度：代わりの信号と主角度の直近の組から直線を当てはめて出す。当てはめが信用できなければ undefined */
+  private fallbackAngle(pts: Partial<Record<Joint, Landmark>>, t: number): number | undefined {
+    const alt = this.altOf(pts)
+    if (!alt) return undefined
+    const buf = (this.altBuf.get(alt.kind) ?? []).filter(x => t - x.t <= HISTORY_MS * 2)
+    if (buf.length < FALLBACK_MIN_PAIRS) return undefined
+    const n = buf.length
+    const ms = buf.reduce((x, y) => x + y.s, 0) / n
+    const ma = buf.reduce((x, y) => x + y.a, 0) / n
+    let sxx = 0
+    let sxy = 0
+    let syy = 0
+    for (const x of buf) { sxx += (x.s - ms) ** 2; sxy += (x.s - ms) * (x.a - ma); syy += (x.a - ma) ** 2 }
+    if (sxx < 1e-9 || syy < 1e-9) return undefined
+    if (Math.abs(sxy) / Math.sqrt(sxx * syy) < FALLBACK_MIN_CORR) return undefined
+    const beta = sxy / sxx
+    return Math.min(180, Math.max(10, ma + beta * (alt.v - ms)))
   }
 
   /** 左右のうち見えている側（visibility の平均が高い方。直前の側と近いときは直前の側）を選ぶ。bss は前脚を優先する */
@@ -579,6 +760,11 @@ export class RepTracker {
     rep: ActiveRep, angles: Record<string, number>, a: number, t: number, pts: Partial<Record<Joint, Landmark>>, frame: MeasureFrame,
   ) {
     rep.frames.push(frame)
+    if (frame.fb !== undefined) {
+      const fbs = rep.fb ?? (rep.fb = { n: 0, minA: Infinity, minT: t })
+      fbs.n++
+      if (a <= fbs.minA) { fbs.minA = a; fbs.minT = t }
+    }
     // 同じ値が続くとき（底で止まったとき）は最後のフレームを最下点にする（止まっている間を「上げる動作」に数えない）
     if (a <= rep.minAngle) {
       rep.minAngle = a
@@ -602,9 +788,27 @@ export class RepTracker {
   private finishRep(rep: ActiveRep, endAngle: number, endT: number, t: number) {
     const cfg = CONFIG[this.key]
     // 見えなかった関節の補正（短い欠けの補間・奥側での代用。fill.ts）。レップが終わってから計測するので、前後のコマが使える
-    const frames = refineRep(this.key, rep.frames, { lens: this.refLens(), tuning: this.T })
+    // バーの高さで数えるレップ（bench・pulldown）は、補正したコマの擬似角度もバーの高さから出し直す
+    const bref = this.barMode ? this.barRef() : undefined
+    const frames = refineRep(this.key, rep.frames, {
+      lens: this.refLens(), tuning: this.T,
+      ...(this.barMode && bref !== undefined ? { mainJoints: BAR_JOINTS, drive: (p: Partial<Record<Joint, Landmark>>) => { const h = barHeightRaw(p); return h === undefined ? undefined : barDrive(h, bref) } } : {}),
+    })
     // 最小角度・可動域外の角度の範囲・最下点の位置は、補正後のコマから出し直す（欠けが最下点にかかると、捨てたままでは浅く出る）
     const fin = statsOf(frames, cfg.main, rep.minT)
+    // 代わりの信号（FALLBACK_COUNT）で数えたレップ：最下点の近くに角度のコマ（補間を含む）が無ければ「回数のみ」にする
+    if (rep.fb && rep.fb.n > 0) {
+      const covered = frames.some(f => f.visible && f.angle !== undefined && Math.abs(f.t - (rep.fb as NonNullable<ActiveRep['fb']>).minT) <= FALLBACK_COVER_MS)
+      const moved = fin.minAngle <= cfg.top - MIN_MOTION
+      if (!covered || !moved) {
+        if (cfg.top - Math.min(rep.fb.minA, fin.minAngle) < MIN_MOTION) return // ほとんど動いていない
+        this.reps.push({
+          index: this.reps.length + 1, score: 0, romDeg: 0, eccentricSec: 0, concentricSec: 0, minAngle: 0, maxAngle: 0, issues: [],
+          bottomT: rep.fb.minT / 1000, startT: rep.startT / 1000, countOnly: true,
+        })
+        return
+      }
+    }
     if (fin.minAngle > cfg.top - MIN_MOTION) return // ほとんど動いていない
 
     // 確定後の決め直し（BOTTOM_FIT_MS > 0 のとき）：最下点は谷の近くの放物線の頂点、開始・終了は整えた系列で伸びきりに戻った点
@@ -623,8 +827,22 @@ export class RepTracker {
       if (bounds.endT !== undefined && bounds.endT > fin.minT) endT = bounds.endT
     }
 
-    const maxAngle = Math.max(rep.startMax, endAngle)
-    const romDeg = maxAngle - fin.minAngle
+    // バーの高さで数えたレップ：minAngle・maxAngle は肘の 2D の角度（記録用。画面には出さない）。肘が見えなかったレップは「回数のみ」
+    let maxAngle = Math.max(rep.startMax, endAngle)
+    let minReported = fin.minAngle
+    if (this.barMode) {
+      const elbows = frames.filter(f => f.visible).map(f => f.angles?.elbow).filter((v): v is number => v !== undefined)
+      if (elbows.length === 0) {
+        this.reps.push({
+          index: this.reps.length + 1, score: 0, romDeg: 0, eccentricSec: 0, concentricSec: 0, minAngle: 0, maxAngle: 0, issues: [],
+          bottomT: fin.minT / 1000, startT: rep.startT / 1000, countOnly: true,
+        })
+        return
+      }
+      minReported = Math.min(...elbows)
+      maxAngle = Math.max(...elbows, rep.lead?.angles?.elbow ?? -Infinity)
+    }
+    const romDeg = maxAngle - minReported
     const first = (fin.minT - rep.startT) / 1000
     // 時間は、伸びきり（topPeak − TOP_TOLERANCE）から最下点まで、最下点から伸びきりまで
     const second = (endT - fin.minT) / 1000
@@ -638,16 +856,18 @@ export class RepTracker {
       : undefined
     const meas = measureRep(
       this.key, frames, { startT: rep.startT, minT: fin.minT, endT, ...(fitAngle !== undefined ? { bottomAngle: fitAngle } : {}) }, this.stats, rep.lead,
-      { worldTrust, lift3d: this.lift3dOn ? this.lift3dLens : undefined, tuning: this.T },
+      { worldTrust, lift3d: this.lift3dOn ? this.lift3dLens : undefined, tuning: this.T, topFrames: rep.topFrames },
     )
     const excluded = meas.metrics.placementOk === false
     // 最下点が推定（欠けを補った・代用した・埋められなかった）のレップは、深さを断定できないので、深さ・可動域に関わる減点をしない
     const bottomEstimated = meas.metrics.bottomEstimated === true
 
     const stats: RepStats = {
-      minAngle: fin.minAngle, maxAngle, ranges: fin.ranges, hipY: fin.hipY, kneeY: fin.kneeY,
+      minAngle: minReported, maxAngle, ranges: fin.ranges, hipY: fin.hipY, kneeY: fin.kneeY,
     }
-    const issues: Issue[] = excluded ? [] : formIssues(this.key, stats).filter(i => !(bottomEstimated && DEPTH_ISSUES.includes(i.code)))
+    // バーの高さで数えた bench は、「浅い」の一般のしきい値（肘 100°）を使わない（自分の基準からの低下だけで判定する。analysis.ts）
+    const issues: Issue[] = excluded ? [] : formIssues(this.key, stats)
+      .filter(i => !(bottomEstimated && DEPTH_ISSUES.includes(i.code)) && !(this.barMode && this.key === 'bench' && i.code === 'shallow'))
 
     let romPct: number | undefined
     if (!excluded && !bottomEstimated && this.baseline && this.baseline.romDeg > 0) {
@@ -659,8 +879,10 @@ export class RepTracker {
     }
     if (!excluded) {
       if (!bottomEstimated) {
-        if (this.firstRom === undefined) this.firstRom = romDeg
-        else if (romDeg < this.firstRom * ROM_DROP_RATIO) {
+        // バーの高さで数えたレップは、肘の 2D の可動域（真横から外れると小さく出る）でなく、バーの移動量（0〜1 × 180）で比べる
+        const romForDrop = this.barMode && meas.metrics.barTravel !== undefined ? meas.metrics.barTravel * 180 : romDeg
+        if (this.firstRom === undefined) this.firstRom = romForDrop
+        else if (romForDrop < this.firstRom * ROM_DROP_RATIO) {
           issues.push(makeIssue('rom-drop', '疲れて可動域が狭くなっています', '可動域を保てる回数で止めるか、重量を下げましょう', 10))
         }
       }
@@ -678,7 +900,7 @@ export class RepTracker {
       romPct,
       eccentricSec,
       concentricSec,
-      minAngle: round(fin.minAngle, 1),
+      minAngle: round(minReported, 1),
       maxAngle: round(maxAngle, 1),
       issues,
       bottomT: fin.minT / 1000,
@@ -690,7 +912,7 @@ export class RepTracker {
       this.stats.firstVelocities.push(meas.velocityNorm)
     }
     // 1レップ目（撮影条件が悪い回は数えない）の軌道を基準にする
-    const isFirstGood = this.reps.every(r => r.metrics?.placementOk === false)
+    const isFirstGood = this.reps.every(r => r.metrics?.placementOk === false || r.countOnly)
     if (!excluded && isFirstGood && meas.path) this.stats.firstPath = meas.path
     this.reps.push(result)
 
@@ -714,7 +936,7 @@ export function summarizeSet(reps: RepResult[], key?: FormExerciseKey): SetSumma
 
   // 撮影条件が悪かったレップ（placementOk=false）は回数には数えるが、平均点・崩れ・可動域の判定からは外す
   const total = reps.length
-  const judged = reps.filter((r) => r.metrics?.placementOk !== false)
+  const judged = reps.filter((r) => r.metrics?.placementOk !== false && !r.countOnly)
   if (judged.length === 0) return { reps: total, avgScore: 0, mainIssues: [], lengthenedOk: false }
   reps = judged
   const avgScore = Math.round(reps.reduce((s, r) => s + r.score, 0) / reps.length)

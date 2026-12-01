@@ -97,6 +97,15 @@ const TH = {
   bssKneeFlexion: 78,
 }
 
+/**
+ * knee-valgus（膝が内側に入る）を崩れとして出すか。出さない（false）。
+ * 理由：正面撮影の 2D の投影角は 3D の外反と一致しない（つま先の向き・φ が 15° ずれるだけで符号が変わりうる）。
+ * 真横（このアプリの基本）では原理的に測れない。正面の「追加の確認」を別機能で作るまで、判定しているように見せない。
+ */
+const KNEE_VALGUS_SHOWN = false as boolean
+/** squat・bss のレポートの注記（真横撮影では膝の内側への倒れ込みを判定していないこと） */
+export const KNEE_VALGUS_NOTE = '膝が内側に入るかは、真横の撮影では判定していません'
+
 /** 前回との比較で「変化あり」とみなすストレッチ点の差（暫定） */
 const TREND_STRETCH_DIFF = 3
 
@@ -183,6 +192,7 @@ const round2 = (v: number) => Math.round(v * 100) / 100
 
 /** 信頼度が足りるレップか。metrics が無い古い形式は、v1 の結果をそのまま使う */
 function isUsable(r: RepResult, minConfidence = MIN_CONFIDENCE): boolean {
+  if (r.countOnly) return false // 回数のみ（関節が隠れていた）：採点・崩れ・角度の統計に使わない
   return r.metrics === undefined || (r.metrics.confidence >= minConfidence && r.metrics.placementOk !== false)
 }
 
@@ -304,7 +314,9 @@ function detectFaults(r: RepResult, ctx: FormContext, personal?: PersonalBaselin
     if (lean !== undefined) { if (lean > leanLimit) add('forward-lean', (lean - leanLimit) / leanLimit, leanCap) }
     else if (v1.has('lean')) add('forward-lean')
 
-    if (m?.heelLift !== undefined && m.heelLift > TH.heelLift) add('heel-lift', (m.heelLift - TH.heelLift) / TH.heelLift)
+    // しきい値は「一般のしきい値」と「立位で推定したゆれ × HEEL_Z」の大きい方（ゆれの下限は heelLiftNoiseTh。無ければ一般のしきい値だけ）
+    const heelTh = Math.max(TH.heelLift, m?.heelLiftNoiseTh ?? 0)
+    if (m?.heelLift !== undefined && m.heelLift > heelTh) add('heel-lift', (m.heelLift - heelTh) / heelTh)
 
     const flex = m?.kneeFlexionBottom
     const lim = lowerLimit('kneeFlexionBottom')
@@ -319,12 +331,22 @@ function detectFaults(r: RepResult, ctx: FormContext, personal?: PersonalBaselin
     else if (v1.has('shallow')) add('shallow')
 
     // 正面で撮れているときだけ（向きが15°ずれると結果が逆になりうる）。2D の見かけの値で 3D の外反ではない
-    if (m?.view === 'front' && m.viewOk === 'ok' && m.kneeValgusDeg !== undefined && m.kneeValgusDeg > TH.kneeValgus) {
+    // 【表示から外した】2D の投影角は 3D の外反と一致せず、このアプリの基本の撮影（真横）では原理的に測れないので、
+    // 崩れの一覧・原因・声かけに出さない。KNEE_VALGUS_SHOWN が false の間、この分岐には到達しない（計測値 kneeValgusDeg は記録だけ残す）
+    if (KNEE_VALGUS_SHOWN && m?.view === 'front' && m.viewOk === 'ok' && m.kneeValgusDeg !== undefined && m.kneeValgusDeg > TH.kneeValgus) {
       add('knee-valgus', (m.kneeValgusDeg - TH.kneeValgus) / TH.kneeValgus)
     }
   } else if (ctx.key === 'bench') {
     const ma = stat('minAngle')
-    if (ma) {
+    if (m?.barCounted) {
+      // バーの高さで測ったレップ：「浅い」の一般のしきい値（肘 100°）は使わず、自分の基準（バーの移動量）からの低下だけで判定する。
+      // 基準が無いときは判定しない（レポートの注記で案内）。基準より max(0.08, 2×MAD) 以上、移動量が小さい（設計値・暫定）
+      const bt = stat('barTravel')
+      if (bt && m.barTravel !== undefined) {
+        const lim = bt.med - marginOf('barTravel', bt)
+        if (m.barTravel < lim) add('shallow', (lim - m.barTravel) / Math.max(lim, 1e-6), capFor('shallow'))
+      }
+    } else if (ma) {
       // 浅い＝最下点の肘の角度が、基準より余裕以上に大きい（下ろしきれていない）
       // 一般の 100° より緩くしない（belowGeneral のとき）
       const lim = withCeil('shallow', ma.med + marginOf('minAngle', ma), BENCH_SHALLOW_GENERAL_DEG)
@@ -332,7 +354,8 @@ function detectFaults(r: RepResult, ctx: FormContext, personal?: PersonalBaselin
     }
     else if (baselineD !== undefined) { if (baselineD < REACH_OK) add('shallow', REACH_OK - baselineD) }
     else if (v1.has('shallow')) add('shallow')
-    if (m?.hipRise !== undefined && m.hipRise > TH.hipRise) add('hip-rise', (m.hipRise - TH.hipRise) / TH.hipRise)
+    const hipTh = Math.max(TH.hipRise, m?.hipRiseNoiseTh ?? 0)
+    if (m?.hipRise !== undefined && m.hipRise > hipTh) add('hip-rise', (m.hipRise - hipTh) / hipTh)
     if (m?.barPathDrift !== undefined && m.barPathDrift > TH.barDrift) add('bar-drift', (m.barPathDrift - TH.barDrift) / TH.barDrift)
   } else if (ctx.key === 'rdl') {
     const knee = m?.kneeAngleBottom
@@ -586,7 +609,13 @@ const repList = (idx: number[]) => idx.map(i => `${i}回目`).join('、')
  */
 function estimateNotes(reps: RepResult[], usable: RepResult[], ctx: FormContext, personal?: PersonalBaseline): string[] {
   const notes: string[] = []
-  const withM = reps.filter(r => r.metrics)
+  const countOnly = reps.filter(r => r.countOnly)
+  if (countOnly.length) notes.push(`回数のみ（関節が隠れていた）：${repList(countOnly.map(r => r.index))}（角度・点・崩れは出していません）`)
+  if (ctx.key === 'squat' || ctx.key === 'bss') notes.push(KNEE_VALGUS_NOTE)
+  if (ctx.key === 'bench' && reps.some(r => r.metrics?.barCounted) && !personal?.stats.barTravel) {
+    notes.push('バーの高さで数えました。「浅い」は、自分の基準（基準動画）があるときだけ判定します')
+  }
+  const withM = reps.filter(r => r.metrics && !r.countOnly)
   const filled = withM.filter(r => (r.metrics?.estimatedRatio ?? 0) >= ESTIMATE_NOTE_MIN && !r.metrics?.mirrored)
   if (filled.length) notes.push(`関節が一時的に見えなかった回：${repList(filled.map(r => r.index))}（前後から補いました）`)
   const mirrored = withM.filter(r => r.metrics?.mirrored)
@@ -639,7 +668,7 @@ function trendOf(report: Pick<FormReport, 'stretch' | 'faults'>, ctx: FormContex
 export function analyzeSet(reps: RepResult[], inCtx: FormContext): FormReport {
   // 基準の種目キーが今の種目と違うときは使わない（別の種目の基準で判定しない）
   const rawCtx: FormContext = inCtx.personal && inCtx.personal.key !== inCtx.key ? { ...inCtx, personal: undefined } : inCtx
-  const measured = reps.filter(r => r.metrics)
+  const measured = reps.filter(r => r.metrics && !r.countOnly)
   const usable = reps.filter(r => isUsable(r, resolveTuning(inCtx.tuning).MIN_CONFIDENCE))
   // 自分の基準は、撮影条件が今のセットと合うときだけ使う。合わなければ一般のしきい値で判定し、注記を出す
   const compat = rawCtx.personal ? baselineCompat(rawCtx.personal, conditionsOf(usable, rawCtx.standing)) : undefined
@@ -648,7 +677,7 @@ export function analyzeSet(reps: RepResult[], inCtx: FormContext): FormReport {
   // 到達度（ストレッチ）は基準の可動域の中央値。personal があるときは旧形式の ctx.baseline をそれで置き換える
   const ctx: FormContext = rawCtx.personal ? { ...rawCtx, baseline: personal ? toEngineBaseline(personal) : undefined } : rawCtx
   // 全レップが低信頼度のときは参考値として全レップの平均。撮影条件が悪かったレップ（placementOk=false）は点を付けない
-  const scored = usable.length ? usable : reps.filter(r => r.metrics?.placementOk !== false)
+  const scored = usable.length ? usable : reps.filter(r => r.metrics?.placementOk !== false && !r.countOnly)
   const overallScore = scored.length ? Math.round(mean(scored.map(r => r.score))) : 0
   const confidence = measured.length ? round2(mean(measured.map(r => r.metrics!.confidence))) : 0
 

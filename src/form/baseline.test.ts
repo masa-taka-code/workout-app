@@ -312,9 +312,9 @@ describe('自分の基準を使った崩れの判定', () => {
     const sq = baseline('squat', stats({ heelLift: stat(0.2, 0.1), kneeFlexionBottom: stat(110) }))
     const front = { view: 'front' as const, kneeValgusDeg: 15, heelLift: 0.05 }
     const sqFaults = faultsOf('squat', three(front), sq)
-    expect(sqFaults).toContain('knee-valgus')
+    expect(sqFaults).not.toContain('knee-valgus') // 表示から外した（analysis.ts の KNEE_VALGUS_SHOWN）
     expect(sqFaults).toContain('heel-lift')
-    expect(faultsOf('squat', three(front))).toEqual(expect.arrayContaining(['knee-valgus', 'heel-lift']))
+    expect(faultsOf('squat', three(front))).toEqual(expect.arrayContaining(['heel-lift']))
     // 基準がなくても、ある（一般の 0.03 以下）ときは出ない
     expect(faultsOf('squat', three({ heelLift: 0.03 }), sq)).not.toContain('heel-lift')
     expect(faultsOf('bench', three({ hipRise: 0.08 }), baseline('bench', stats({})))).toContain('hip-rise')

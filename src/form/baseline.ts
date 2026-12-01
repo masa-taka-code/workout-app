@@ -21,9 +21,10 @@ export const BASELINE_MIN_CONFIDENCE = 0.8
 const MAD_SCALE = 1.4826
 /** 設計値・暫定：基準と今の φ の差がこれを超えたら、基準を使わない（度） */
 export const BASELINE_PHI_DIFF_DEG = 15
-/** 設計値・暫定：判定の余裕の最低値。角度は 8°、かかとの浮きは 0.02（脚の長さに対する比）。ばらつきが大きければ 2×MAD */
+/** 設計値・暫定：判定の余裕の最低値。角度は 8°、かかとの浮きは 0.02（脚の長さに対する比）、バーの移動量は 0.08（0〜1 の比）。ばらつきが大きければ 2×MAD */
 export const MARGIN_MIN_ANGLE = 8
 export const MARGIN_MIN_HEEL = 0.02
+export const MARGIN_MIN_BAR = 0.08
 /** 設計値・暫定：基準の更新をすすめる日数と、重量の差の割合 */
 export const BASELINE_STALE_DAYS = 56
 export const BASELINE_WEIGHT_DIFF = 0.2
@@ -46,7 +47,7 @@ export const BASELINE_MAX_ESTIMATED = 0.2
  */
 export function isBaselineRep(r: RepResult): boolean {
   const m = r.metrics
-  return !!m && m.confidence >= BASELINE_MIN_CONFIDENCE && m.viewOk === 'ok' && m.placementOk !== false
+  return !r.countOnly && !!m && m.confidence >= BASELINE_MIN_CONFIDENCE && m.viewOk === 'ok' && m.placementOk !== false
     && (m.estimatedRatio ?? 0) < BASELINE_MAX_ESTIMATED && !m.mirrored && !m.bottomEstimated
 }
 
@@ -55,12 +56,13 @@ function metricValue(r: RepResult, metric: BaselineMetric): number | undefined {
   if (metric === 'minAngle') return r.minAngle
   if (metric === 'maxAngle') return r.maxAngle
   if (metric === 'romDeg') return r.romDeg
+  if (metric === 'barTravel') return r.metrics?.barTravel
   return r.metrics?.[metric]
 }
 
 const METRICS: BaselineMetric[] = [
   'minAngle', 'maxAngle', 'romDeg', 'kneeFlexionBottom', 'trunkLeanMax',
-  'hipFlexionBottom', 'elbowFlexionBottom', 'elbowExtensionTop', 'heelLift',
+  'hipFlexionBottom', 'elbowFlexionBottom', 'elbowExtensionTop', 'heelLift', 'barTravel',
 ]
 
 /** 最頻値（同数なら先に出たもの） */
@@ -154,7 +156,7 @@ export const BASELINE_INCOMPAT_NOTE = '基準と撮影条件が違うため一�
 
 /** 判定の余裕 = max(最低の余裕, 2×MAD)。最低の余裕は角度 8°、かかとの浮き 0.02 */
 export function marginOf(metric: BaselineMetric, stat: BaselineStat): number {
-  const min = metric === 'heelLift' ? MARGIN_MIN_HEEL : MARGIN_MIN_ANGLE
+  const min = metric === 'heelLift' ? MARGIN_MIN_HEEL : metric === 'barTravel' ? MARGIN_MIN_BAR : MARGIN_MIN_ANGLE
   return Math.max(min, 2 * stat.mad)
 }
 

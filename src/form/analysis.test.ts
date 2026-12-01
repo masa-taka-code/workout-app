@@ -300,18 +300,15 @@ describe('崩れの検出としきい値', () => {
     expect(codes('squat', one({ kneeFlexionBottom: 85 }, { romDeg: 90 }), { baseline })).toEqual([])
     expect(codes('squat', one({ kneeFlexionBottom: 85 }, { romDeg: 100 }), { baseline })).toEqual([])
   })
-  it('squat：knee-valgus は front で viewOk が ok のとき 10° 超だけ', () => {
+  it('squat：knee-valgus は表示から外した（正面・真横のどちらでも、計測値が大きくても出ない）。注記は常に出る', () => {
     const front = { view: 'front' as const, kneeFlexionBottom: 120 }
-    expect(codes('squat', one({ ...front, kneeValgusDeg: 11 }))).toEqual(['knee-valgus'])
-    expect(codes('squat', one({ ...front, kneeValgusDeg: 10 }))).toEqual([])
-    expect(codes('squat', one({ kneeFlexionBottom: 120, kneeValgusDeg: 20 }))).toEqual([]) // side では出さない
-    // 向きが ok でない（caution・ng）正面では出さない
-    expect(codes('squat', one({ ...front, viewOk: 'caution', kneeValgusDeg: 20 }))).toEqual([])
-    expect(codes('squat', one({ ...front, viewOk: 'ng', kneeValgusDeg: 20 }))).toEqual([])
-    // 表示名は「見える」（2D の見かけの値）
-    const f = analyzeSet(one({ ...front, kneeValgusDeg: 20 }), ctx('squat')).faults[0]
-    expect(f.label).toBe('膝が内側に入って見える')
-    expect(f.evidence).toContain('R² 0〜64%')
+    expect(codes('squat', one({ ...front, kneeValgusDeg: 20 }))).toEqual([])
+    expect(codes('squat', one({ ...front, kneeValgusDeg: 45 }))).toEqual([])
+    expect(codes('squat', one({ kneeFlexionBottom: 120, kneeValgusDeg: 20 }))).toEqual([]) // 真横でも出ない
+    expect(analyzeSet(one({ ...front, kneeValgusDeg: 20 }), ctx('squat')).faults.map(f => f.code)).not.toContain('knee-valgus')
+    expect(analyzeSet(one({ kneeFlexionBottom: 120 }), ctx('squat')).notes).toContain('膝が内側に入るかは、真横の撮影では判定していません')
+    expect(analyzeSet(one({ kneeFlexionBottom: 85 }), ctx('bss')).notes).toContain('膝が内側に入るかは、真横の撮影では判定していません')
+    expect(analyzeSet(one({ elbowFlexionBottom: 100 }), ctx('ohp')).notes ?? []).not.toContain('膝が内側に入るかは、真横の撮影では判定していません')
   })
   it('squat：計測値が無ければ v1 の shallow / lean を使う', () => {
     expect(codes('squat', one({}, { issues: [issue('shallow'), issue('lean')] }))).toEqual(['forward-lean', 'shallow'])

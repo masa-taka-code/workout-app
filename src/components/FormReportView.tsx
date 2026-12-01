@@ -6,7 +6,7 @@ import { baselineAdvice, buildBaseline } from '../form/baseline'
 import BodyMap from './BodyMap'
 import {
   BASELINE_TOO_FEW_TEXT, CAUSE_LABEL, SAFETY_FAULT_CODES, barWidth, baselineButtonText, baselineConfirmText, conditionWord, confidenceDots, groupFaults,
-  badPlacementReps, isReferenceRep, levelIndex, onlyLowConfidence, pctText, repsText, shareText,
+  badPlacementReps, countOnlyReps, depthText, isReferenceRep, levelIndex, onlyLowConfidence, pctText, repsText, shareText,
 } from './reportFormat'
 import './FormReportView.css'
 
@@ -378,9 +378,9 @@ export default function FormReportView({
                 return (
                   <tr key={r.index} className={ref ? 'frv-ref' : undefined}>
                     <th scope="row">{r.index}{ref && <span className="frv-ref-tag">参考</span>}</th>
-                    <td>{r.metrics?.placementOk === false ? '—' : Math.round(r.score)}</td>
-                    <td>{Math.round(r.minAngle)}°</td>
-                    <td>{r.eccentricSec.toFixed(1)}秒</td>
+                    <td>{r.countOnly || r.metrics?.placementOk === false ? '—' : Math.round(r.score)}</td>
+                    <td>{depthText(r)}</td>
+                    <td>{r.countOnly ? '—' : `${r.eccentricSec.toFixed(1)}秒`}</td>
                     <td>{m?.velocityLossPct !== undefined ? `${Math.round(m.velocityLossPct)}%` : '—'}</td>
                     <td>{m?.stickingAngle !== undefined ? `${Math.round(m.stickingAngle)}°` : '—'}</td>
                   </tr>
@@ -389,6 +389,12 @@ export default function FormReportView({
             </tbody>
           </table>
         </div>
+        {countOnlyReps(reps).length > 0 && (
+          <p className="muted small">{repsText(countOnlyReps(reps))}は回数のみ（関節が隠れていた）。角度・点は出していません。</p>
+        )}
+        {reps.some(r => r.metrics?.barCounted) && (
+          <p className="muted small">バーの高さで数えた回の深さは、肘の角度が信頼できるときだけ表示します（真横から外れると、肘の角度は小さく出るため）。</p>
+        )}
         <p className="muted small">深さ：最も曲がった時の主関節の角度。粘り所：上げる途中でいちばん遅くなった角度。参考：撮影が不安定で目安にとどめる回。</p>
       </Section>
 

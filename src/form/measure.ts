@@ -12,6 +12,7 @@ import type { PlacementLevel } from './placement'
 import type { Joint, Side } from './rules'
 import { lift3dAngle, lift3dSupported } from './lift3d'
 import type { Lift3dLens } from './lift3d'
+import { noiseSd, movingMedian } from './bottom'
 import { DEFAULT_TUNING, resolveTuning } from './tuning'
 import type { FormTuning } from './tuning'
 
@@ -88,6 +89,20 @@ export interface MeasureFrame {
   worldLen?: number
   /** このフレームの撮影条件の判定（直近 1 秒の中央値）。判定していなければ undefined */
   placement?: PlacementLevel
+  /** 主関節が見えず、代わりの信号（FALLBACK_COUNT）で数えたコマの擬似角度。このコマは visible=false で、角度の系列には入らない */
+  fb?: number
+}
+
+/** バーの高さで数える種目（BAR_COUNT）。bench・pulldown */
+export function isBarKey(key: FormExerciseKey): boolean {
+  return key === 'bench' || key === 'pulldown'
+}
+
+/** バーの高さの生の値：肩から手首の縦距離（手首が肩より上なら正。画面の高さを 1 とした長さ）。測れなければ undefined */
+export function barHeightRaw(pts: Partial<Record<Joint, Landmark>>): number | undefined {
+  const sh = pts.shoulder
+  const wr = pts.wrist
+  return sh && wr ? sh.y - wr.y : undefined
 }
 
 /** 設計値・暫定：レップのフレームのうち、撮影条件が ng のものがこの割合以上なら、そのレップを撮影条件不良（placementOk=false）にする */
@@ -185,16 +200,47 @@ export function combineConfidence(visTerm: number, viewOk: ViewOk, stability: nu
   return round(clamp(visTerm * ANGLE_TERM[viewOk] * stability * (1 - missingRatio), 0, 1), 2)
 }
 
-/** 体節長の安定度：セット内の中央値に対する比が 0.85〜1.15 に入るフレームの割合 */
+/**
+ * 体節長の安定度：セット内の中央値に対する比が 0.85〜1.15 に入るフレームの割合。
+ * forearmOnly（bench・pulldown。STABILITY_FOREARM）のときは、前腕（segB）だけで見る
+ * （上腕は肘の開きと撮影の向きで画面上の長さが縮むので、縮みを「推定の失敗」と見なさない）。
+ */
 export function segmentStability(
   frames: MeasureFrame[], medA: number | undefined, medB: number | undefined, range: { min: number; max: number } = { min: STABLE_MIN, max: STABLE_MAX },
+  forearmOnly = false,
 ): number {
-  if (!medA || !medB) return 0
+  if (!medB || (!forearmOnly && !medA)) return 0
   const withSeg = frames.filter((f) => f.segA !== undefined && f.segB !== undefined)
   if (withSeg.length === 0) return 0
   const inRange = (v: number, m: number) => v / m >= range.min && v / m <= range.max
-  const ok = withSeg.filter((f) => inRange(f.segA as number, medA) && inRange(f.segB as number, medB))
+  const ok = withSeg.filter((f) => (forearmOnly || inRange(f.segA as number, medA as number)) && inRange(f.segB as number, medB))
   return ok.length / withSeg.length
+}
+
+/**
+ * 持続した最大量：どの時刻 t でも [t, t+holdMs] の系列の最小値を取り、その最大を返す。holdMs のあいだ、ずっと超えていた量になる
+ * （ノイズが 1 コマだけ飛び出しても拾わない）。holdMs が 0 以下なら通常の最大値。
+ * 窓が系列の終わりからはみ出す（コマが足りない）ときは、その窓を使わない。使える窓が 1 つも無ければ undefined。times はミリ秒で昇順。
+ */
+export function sustainedMax(series: number[], times: number[], holdMs: number): number | undefined {
+  const n = series.length
+  if (n === 0 || times.length !== n) return undefined
+  if (holdMs <= 0) return Math.max(...series)
+  const dts: number[] = []
+  for (let i = 1; i < n; i++) dts.push(times[i] - times[i - 1])
+  const dt = dts.length ? (median(dts) as number) : 0
+  let best: number | undefined
+  for (let i = 0; i < n; i++) {
+    let min = series[i]
+    let end = times[i]
+    for (let k = i + 1; k < n && times[k] - times[i] <= holdMs + 1e-6; k++) {
+      min = Math.min(min, series[k])
+      end = times[k]
+    }
+    if (end - times[i] + dt / 2 + 1e-6 < holdMs) continue // 窓が系列の終わりをはみ出す
+    if (best === undefined || min > best) best = min
+  }
+  return best
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +431,8 @@ export interface MeasureOptions {
    * 記録だけで、採点・崩れの判定・基準には使わない。渡さなければ計算しない
    */
   lift3d?: Lift3dLens
+  /** heel-lift の基準：開始前の伸びきりの区間（直前の top。最大 1 秒）のコマ。HEEL_HOLD_MS・HEEL_Z が 0 のときは使わない */
+  topFrames?: MeasureFrame[]
   /** 調整の対象の定数の差し替え（tuning.ts）。無ければ既定値。MIN_VISIBILITY はここでは使わない（engine・fill の「見えている」判定にだけ効く） */
   tuning?: Partial<FormTuning>
 }
@@ -495,7 +543,9 @@ export function measureRep(
   const medA = median(set.segA)
   const medB = median(set.segB)
   const T = resolveTuning(opts.tuning)
-  const stability = segmentStability(vis, medA, medB, { min: T.STABLE_MIN, max: T.STABLE_MAX })
+  const barMode = isBarKey(key) && T.BAR_COUNT
+  const barKey = isBarKey(key)
+  const stability = segmentStability(vis, medA, medB, { min: T.STABLE_MIN, max: T.STABLE_MAX }, barKey && T.STABILITY_FOREARM)
 
   // 見えない部分の補正（fill.ts）の印：推定のコマの割合、奥側で代用したコマの割合
   const estimatedRatio = frames.length > 0 ? frames.filter(isEstimatedFrame).length / frames.length : 0
@@ -508,6 +558,7 @@ export function measureRep(
     view,
     viewOk,
   }
+  if (barMode) metrics.barCounted = true
   if (estimatedRatio > 0) metrics.estimatedRatio = round(estimatedRatio, 2)
   if (mirroredRatio > 0) metrics.mirrored = true
   if (opts.worldTrust !== undefined) metrics.worldTrust = opts.worldTrust
@@ -550,7 +601,16 @@ export function measureRep(
   // 最下点の決め直しがあれば、最下点のコマの主角度を置き換える（最下点の角度から出す指標を、下ぶれした最小値でなく決め直した値にする）
   const rawBottom = bottom
   if (win.bottomAngle !== undefined) {
-    bottom = { ...bottom, angle: win.bottomAngle, angles: { ...bottom.angles, [CONFIG[key].main]: win.bottomAngle } }
+    // バーの高さで数えたレップでは、frame.angle はバーの高さの擬似角度（180×高さ）で、肘の本当の角度は angles.elbow に残してある
+    bottom = { ...bottom, angle: win.bottomAngle, ...(barMode ? {} : { angles: { ...bottom.angles, [CONFIG[key].main]: win.bottomAngle } }) }
+  }
+
+  if (barMode) {
+    // バーの高さ：frame.angle は 180×高さ。最下点の高さと、伸びきり（開始前と区間内の最大）からの移動量
+    const topH = Math.max(lead?.angle ?? -Infinity, ...vis.map((f) => f.angle as number)) / 180
+    const botH = (bottom.angle as number) / 180
+    metrics.barDepthBottom = round(botH, 3)
+    metrics.barTravel = round(Math.max(0, topH - botH), 3)
   }
 
   // 最下点が推定か：最下点の前後に、主関節の 3 点のどれかが measured でないコマがある（補間・代用・埋められなかった）
@@ -576,18 +636,18 @@ export function measureRep(
   // 安全に関わる崩れ（hip-rise・lean-back・knee-valgus）は、実測のコマだけから出す（推定のコマの値で断定しない）
   const safeVis = vis.filter((f) => !isEstimatedFrame(f))
 
-  if (key === 'squat') measureSquat(metrics, vis, safeVis, bottom, lead, refLen)
-  else if (key === 'bench') measureBench(metrics, result, vis, safeVis, bottom, win, set, medB)
+  if (key === 'squat') measureSquat(metrics, vis, safeVis, bottom, lead, refLen, win, opts.topFrames, T)
+  else if (key === 'bench') measureBench(metrics, result, vis, safeVis, bottom, win, set, medB, T)
   else if (key === 'curl') measureCurl(metrics, vis, lead)
   else if (key === 'rdl') measureRdl(metrics, bottom)
   else if (key === 'ohp') measureOhp(metrics, vis, safeVis, bottom, lead)
   else if (key === 'lateral') measureLateral(metrics, vis, bottom)
-  else if (key === 'pulldown') measurePulldown(metrics, vis, safeVis, lead)
+  else if (key === 'pulldown') measurePulldown(metrics, vis, safeVis, lead, barMode)
   else if (key === 'ohext') measureOhext(metrics, vis, bottom)
   else measureBss(metrics, vis, bottom)
 
   // 主関節が伸張側の範囲にいた時間の割合（squat・bench のみ。curl は伸張域がレップの外側、新6種目は基準が未確定）
-  if (key === 'squat' || key === 'bench') {
+  if (key === 'squat' || (key === 'bench' && !barMode)) {
     const limit = key === 'squat' ? STRETCH_SQUAT_MAX : STRETCH_BENCH_MAX
     const span = vis[vis.length - 1].t - vis[0].t
     if (span > 0) {
@@ -601,8 +661,14 @@ export function measureRep(
   return result
 }
 
+/** 設計値・暫定：heel-lift・hip-rise の持続量の計算に使う、足の点の visibility の下限（足の点はゆれが大きいので 0.5 より厳しくする） */
+const FOOT_MIN_VISIBILITY = 0.7
+/** 設計値・暫定：heel-lift の基準に使う、伸びきりで静止していたコマの最小数（これ未満なら持続量を判定しない） */
+const HEEL_REF_MIN_FRAMES = 5
+
 function measureSquat(
   m: RepMetrics, vis: MeasureFrame[], safeVis: MeasureFrame[], bottom: MeasureFrame, lead: MeasureFrame | undefined, legLen: number,
+  win: RepWindow, topFrames: MeasureFrame[] | undefined, T: FormTuning,
 ) {
   m.kneeFlexionBottom = round(180 - (bottom.angle as number), 1)
   const torso = vis.map((f) => f.angles?.torso).filter((v): v is number => v !== undefined)
@@ -628,15 +694,43 @@ function measureSquat(
     if (!heel || !toe || (heel.visibility ?? 0) < MIN_VISIBILITY || (toe.visibility ?? 0) < MIN_VISIBILITY) return undefined
     return toe.y - heel.y
   }
-  const ref = (lead ? offset(lead) : undefined) ?? offset(vis[0])
-  if (ref !== undefined && legLen > 0) {
-    let max = 0
-    for (const f of vis) {
-      const o = offset(f)
-      if (o !== undefined) max = Math.max(max, o - ref)
+  if (T.HEEL_HOLD_MS > 0 || T.HEEL_Z > 0) {
+    // 持続量：基準は伸びきりで静止していた複数コマの中央値。中心の 5 コマの中央値で整えた系列の「HEEL_HOLD_MS 続いた上昇量」。
+    // 判定の下限は HEEL_Z × 基準の区間のゆれ（呼び出し側の analysis が一般のしきい値と大きい方を取る）
+    const strict = (f: MeasureFrame): number | undefined => {
+      if (!f.pose || !f.side) return undefined
+      const [heelI, toeI] = f.side === 'left' ? [29, 31] : [30, 32]
+      const heel = f.pose[heelI]
+      const toe = f.pose[toeI]
+      if (!heel || !toe || (heel.visibility ?? 0) < FOOT_MIN_VISIBILITY || (toe.visibility ?? 0) < FOOT_MIN_VISIBILITY) return undefined
+      return toe.y - heel.y
     }
-    m.heelLift = round(max / legLen, 3)
+    const refVals = (topFrames ?? []).map(strict).filter((v): v is number => v !== undefined)
+    if (refVals.length >= HEEL_REF_MIN_FRAMES && legLen > 0) {
+      const ref = median(refVals) as number
+      const pts = vis.flatMap((f) => { const o = strict(f); return o === undefined ? [] : [{ t: f.t, v: o - ref }] })
+      if (pts.length >= 3) {
+        const sm = movingMedian(pts.map((p) => p.v), 5)
+        const sus = sustainedMax(sm, pts.map((p) => p.t), T.HEEL_HOLD_MS)
+        if (sus !== undefined) m.heelLift = round(Math.max(0, sus) / legLen, 3)
+      }
+      if (T.HEEL_Z > 0) {
+        const sd = noiseSd(refVals)
+        if (sd !== undefined) m.heelLiftNoiseTh = round((T.HEEL_Z * sd * Math.sqrt(1 + 1 / refVals.length)) / legLen, 4)
+      }
+    }
+  } else {
+    const ref = (lead ? offset(lead) : undefined) ?? offset(vis[0])
+    if (ref !== undefined && legLen > 0) {
+      let max = 0
+      for (const f of vis) {
+        const o = offset(f)
+        if (o !== undefined) max = Math.max(max, o - ref)
+      }
+      m.heelLift = round(max / legLen, 3)
+    }
   }
+  void win
 
   // 正面撮影のときだけ：膝の内側への倒れ込み（股関節-膝-足首の投影角の 180° からのずれ。膝が内側なら正）
   if (m.view === 'front') {
@@ -667,7 +761,7 @@ function valgusDeg(f: MeasureFrame): number | undefined {
 
 function measureBench(
   m: RepMetrics, result: MeasureResult, vis: MeasureFrame[], safeVis: MeasureFrame[], bottom: MeasureFrame, win: RepWindow, set: SetStats,
-  forearm: number,
+  forearm: number, T: FormTuning,
 ) {
   // バー軌道のずれ：1レップ目の軌道との差の最大 ÷ 前腕の長さ（1レップ目は 0）
   const wrist = vis.flatMap((f) => (f.pts?.wrist ? [{ t: f.t, x: f.pts.wrist.x }] : []))
@@ -690,7 +784,33 @@ function measureBench(
   }
   const h0 = hipAt(bottom)
   const sh = bottom.pts?.shoulder
-  if (h0 && sh) {
+  if ((T.HIP_HOLD_MS > 0 || T.HIP_Z > 0) && sh) {
+    // 持続量：基準は最下点 ±100ms の腰の y の中央値。上げる動作中の（基準 − y）の「HIP_HOLD_MS 続いた量」。
+    // 判定の下限は HIP_Z × 最下点 ±200ms の腰の y のゆれ（analysis が一般のしきい値と大きい方を取る）
+    const hs = (f: MeasureFrame): number | undefined => {
+      if (!f.pose || !f.side) return undefined
+      const h = f.pose[SIDE_INDEX[f.side].hip]
+      return h && (h.visibility ?? 0) >= FOOT_MIN_VISIBILITY ? h.y : undefined
+    }
+    const near = (ms: number) => safeVis.filter((f) => Math.abs(f.t - win.minT) <= ms).map(hs).filter((v): v is number => v !== undefined)
+    const base = near(100)
+    const wide = near(200)
+    const sh0 = bottom.pts?.shoulder
+    const hb = hipAt(bottom)
+    const torso = sh0 && hb ? dist(sh0, hb) : 0
+    if (base.length >= 2 && torso > 0) {
+      const ref = median(base) as number
+      const pts = safeVis.flatMap((f) => { const y = hs(f); return y === undefined || f.t < win.minT || f.t > win.endT ? [] : [{ t: f.t, v: ref - y }] })
+      if (pts.length >= 2) {
+        const sus = sustainedMax(pts.map((p) => p.v), pts.map((p) => p.t), T.HIP_HOLD_MS)
+        if (sus !== undefined) m.hipRise = round(Math.max(0, sus) / torso, 3)
+      }
+      if (T.HIP_Z > 0) {
+        const sd = noiseSd(wide)
+        if (sd !== undefined) m.hipRiseNoiseTh = round((T.HIP_Z * sd * Math.sqrt(1 + 1 / base.length)) / torso, 4)
+      }
+    }
+  } else if (h0 && sh) {
     const torso = dist(sh, h0)
     if (torso > 0) {
       let max = 0
@@ -769,14 +889,19 @@ function measureLateral(m: RepMetrics, vis: MeasureFrame[], bottom: MeasureFrame
 }
 
 /** pulldown：体幹の後傾の最大、体幹の振れ、上で伸ばしきったときの肘の内角 */
-function measurePulldown(m: RepMetrics, vis: MeasureFrame[], safeVis: MeasureFrame[], lead: MeasureFrame | undefined) {
+function measurePulldown(m: RepMetrics, vis: MeasureFrame[], safeVis: MeasureFrame[], lead: MeasureFrame | undefined, barMode = false) {
   const max = maxLeanBack(safeVis, facingOf(vis))
   if (max !== undefined) m.trunkLeanBack = max
   const tr = range(vis.map((f) => f.angles?.trunkSigned).filter((v): v is number => v !== undefined))
   if (tr !== undefined) m.torsoRange = round(tr, 1)
   // 開始前に最も伸びていたフレームも候補に入れる（curl の最下点と同じ考え方）
-  let ext = lead?.angle
-  for (const f of vis) if (ext === undefined || (f.angle as number) > ext) ext = f.angle
+  // バーの高さで数えたレップでは frame.angle がバーの高さの擬似角度なので、肘の本当の角度（angles.elbow）で見る（partial-top は肘の角度のまま）
+  const elbowOf = (f: MeasureFrame): number | undefined => (barMode ? f.angles?.elbow : f.angle)
+  let ext = lead ? elbowOf(lead) : undefined
+  for (const f of vis) {
+    const v = elbowOf(f)
+    if (v !== undefined && (ext === undefined || v > ext)) ext = v
+  }
   if (ext !== undefined) m.elbowExtensionTop = round(ext, 1)
 }
 

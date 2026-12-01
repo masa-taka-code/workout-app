@@ -48,7 +48,7 @@ export function gitSha(): string {
 
 export const today = (): string => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
 
-const REP_COLS = ['ti', 'a', 'b', 'c', 'tt', 'ta', 'eB', 'cB', 'eA', 'cA', 'ea', 'ca', 'conf', 'use', 'pl', 'er', 'be', 'mir', 'view', 'vok', 'wt', 'phi', 'lv', 'dt', 'jd', 'dtP'] as const
+const REP_COLS = ['ti', 'a', 'b', 'c', 'tt', 'ta', 'eB', 'cB', 'eA', 'cA', 'ea', 'ca', 'conf', 'use', 'pl', 'er', 'be', 'mir', 'view', 'vok', 'wt', 'phi', 'lv', 'dt', 'jd', 'dtP', 'co', 'bar'] as const
 const r3 = (v: number): number | null => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : null)
 
 export function savePart(runId: string, ex: string, data: Data): void {

@@ -320,7 +320,9 @@ describe('squat の指標', () => {
 
   it('かかとが 0.04 浮けば、脚の長さ 0.4 に対して 0.1', () => {
     const x = one((f) => squatPose(f.angle, 20, { heelLift: 0.04 * f.progress }))
-    expect(x.heelLift).toBeCloseTo(0.1, 3)
+    // 既定は「250ms 続いた上昇量」（HEEL_HOLD_MS）。だんだん上がる動きなので、最大の 0.1 より少し小さく出る
+    expect(x.heelLift).toBeGreaterThan(0.085)
+    expect(x.heelLift).toBeLessThanOrEqual(0.1005)
   })
 
   it('膝の倒れ込み：正面（肩幅 ÷ 胴 ≥ 0.6）で、膝が内側なら正、外側なら負。真横では出さない', () => {

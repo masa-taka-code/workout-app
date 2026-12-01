@@ -69,6 +69,12 @@ export interface RepResult {
   startT?: number
   /** v2 の計測値（計測側が埋める。古いテストの互換のため省略可） */
   metrics?: RepMetrics
+  /**
+   * 回数のみ（関節が隠れていて、角度を出せなかったレップ）。代わりの信号（腰の高さ・体幹の傾き・バーの高さ）で数えただけで、
+   * minAngle・maxAngle・romDeg・score・テンポの値は意味を持たない（0）。採点・崩れ・角度の統計・自分の基準・平均点から除外し、
+   * 画面では角度・点を「—」と表示する。
+   */
+  countOnly?: true
 }
 
 export interface FrameResult {
@@ -152,6 +158,15 @@ export interface RepMetrics {
    * 記録だけで、採点・崩れの判定・基準には使わない。設定「試験的な3D角度を記録する」がオフ・world が不信・立位の長さが無いときは付けない
    */
   angle3dBottom?: number
+  /**
+   * バーの高さで数えたレップか（bench・pulldown。tuning の BAR_COUNT）。true のとき、RepResult の minAngle・maxAngle は
+   * 肘の 2D の角度（真横から外れると小さく出る）なので、画面では角度を出さない（試験的な 3D 角度 angle3dBottom があるときだけ出す）
+   */
+  barCounted?: boolean
+  /** バーの高さの最下点（0〜1。肩から手首の縦距離 ÷ 伸びきりの値）。barCounted のとき */
+  barDepthBottom?: number
+  /** バーの移動量（伸びきりの高さ − 最下点の高さ。0〜1）。bench の「浅い」を自分の基準からの低下だけで判定するのに使う */
+  barTravel?: number
   /** 上げる動作の平均速度（m/s、推定。腰＝squat、手首＝bench/curl の上下動から） */
   concentricVelocity?: number
   /** そのセットの最初の2レップの最大速度に対する低下率（%） */
@@ -171,15 +186,22 @@ export interface RepMetrics {
   trunkLeanBottom?: number
   /** 最下点での股関節モーメントの割合 0〜1（バー≒肩の水平位置から股関節・膝までの水平距離の比） */
   hipMomentShare?: number
-  /** かかとの浮き（つま先に対するかかとの上昇量の最大、脚の長さに対する比） */
+  /**
+   * かかとの浮き（つま先に対するかかとの上昇量、脚の長さに対する比）。HEEL_HOLD_MS が 0 のときは最大値、
+   * 0 より大きいときは「その時間続いた上昇量」（基準は伸びきりで静止していた複数コマの中央値）
+   */
   heelLift?: number
+  /** かかとの浮きの判定の下限（脚の長さに対する比）：HEEL_Z × 立位で推定したゆれ。一般のしきい値とは別に、これを下回る浮きは崩れにしない（HEEL_Z が 0 のときは付けない） */
+  heelLiftNoiseTh?: number
   /** 正面撮影のときの膝の内側への倒れ込み（膝の投影角、度。2D の見かけの値で、3D の外反とは一致しない） */
   kneeValgusDeg?: number
   // --- bench ---
   /** 手首の水平方向のずれ（そのセットの1レップ目の軌道との差の最大、前腕の長さに対する比） */
   barPathDrift?: number
-  /** 上げる動作中の腰の持ち上がり（胴の長さに対する比） */
+  /** 上げる動作中の腰の持ち上がり（胴の長さに対する比）。HIP_HOLD_MS が 0 のときは最大値、0 より大きいときは「その時間続いた上昇量」 */
   hipRise?: number
+  /** 腰の上昇の判定の下限（胴の長さに対する比）：HIP_Z × 最下点付近のゆれ。HIP_Z が 0 のときは付けない */
+  hipRiseNoiseTh?: number
   // --- curl ---
   /** 上腕の前後の振れ（度） */
   upperArmRange?: number
@@ -378,7 +400,7 @@ export interface BaselineStat {
 
 export type BaselineMetric =
   | 'minAngle' | 'maxAngle' | 'romDeg' | 'kneeFlexionBottom' | 'trunkLeanMax'
-  | 'hipFlexionBottom' | 'elbowFlexionBottom' | 'elbowExtensionTop' | 'heelLift'
+  | 'hipFlexionBottom' | 'elbowFlexionBottom' | 'elbowExtensionTop' | 'heelLift' | 'barTravel'
 
 /** 基準を取ったときの撮影条件（今の撮影と比べて、使えるかを決める） */
 export interface BaselineConditions {

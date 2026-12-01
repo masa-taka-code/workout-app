@@ -105,6 +105,9 @@ export interface RepRow {
   jd: string
   /** g2：自分の基準を渡したときの検出の有無（dt と同じ並び）。基準が作れなかったセットは dt と同じ */
   dtP: string
+  /** 後半：回数のみのレップ（1）・バーの高さで数えたレップ（1）。どちらも角度 c は出していない（NaN） */
+  co: 0 | 1
+  bar: 0 | 1
 }
 
 export const codesOf = (ex: Ex): string[] => faultDefsFor(ex).map(d => d.code)
@@ -227,19 +230,20 @@ export function runSet(sc: SceneV2, ns: string, cell: number, set: number, opts:
     defs.forEach(d => {
       lv += LEVELS.indexOf(t.faults[d.code].level)
       dt += detectedBy.get(d.code)?.has(r.index) ? '1' : '0'
-      jd += judgedFor(d.code, r, T) ? '1' : '0'
+      jd += !r.countOnly && judgedFor(d.code, r, T) ? '1' : '0'
       dtP += detectedByP.get(d.code)?.has(r.index) ? '1' : '0'
     })
     rows.push({
-      s: setRow, ti: t.index, a: t.angle3d, b: t.angle2d, c: r.minAngle, tt: t.bottomT, ta: r.bottomT ?? NaN,
-      eB: t.eccB, cB: t.conB, eA: t.eccA, cA: t.conA, ea: r.eccentricSec, ca: r.concentricSec,
+      // 回数のみのレップと、バーの高さで数えた bench・pulldown は、角度を出していない（画面にも出さない）ので c は NaN（試験的な 3D 角度があればそれ）
+      s: setRow, ti: t.index, a: t.angle3d, b: t.angle2d, c: r.countOnly ? NaN : mt?.barCounted ? (mt.angle3dBottom ?? NaN) : r.minAngle, tt: t.bottomT, ta: r.bottomT ?? NaN,
+      eB: t.eccB, cB: t.conB, eA: t.eccA, cA: t.conA, ea: r.countOnly ? NaN : r.eccentricSec, ca: r.countOnly ? NaN : r.concentricSec,
       conf: mt?.confidence ?? 0,
-      use: mt && (mt.confidence < T.MIN_CONFIDENCE || mt.placementOk === false) ? 0 : 1,
+      use: r.countOnly || (mt && (mt.confidence < T.MIN_CONFIDENCE || mt.placementOk === false)) ? 0 : 1,
       pl: mt?.placementOk === undefined ? -1 : mt.placementOk ? 1 : 0,
       er: mt?.estimatedRatio ?? 0, be: mt?.bottomEstimated ? 1 : 0, mir: mt?.mirrored ? 1 : 0,
       view: mt?.view ?? 'unknown', vok: mt?.viewOk ?? 'caution',
       wt: mt?.worldTrust === undefined ? -1 : mt.worldTrust ? 1 : 0,
-      phi: mt?.phiDeg ?? -1, lv, dt, jd, dtP,
+      phi: mt?.phiDeg ?? -1, lv, dt, jd, dtP, co: r.countOnly ? 1 : 0, bar: mt?.barCounted ? 1 : 0,
     })
   }
   setRow.ms = Math.round((performance.now() - t0) * 10) / 10

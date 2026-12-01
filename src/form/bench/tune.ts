@@ -34,6 +34,10 @@ interface Args {
   final: boolean
   force: boolean
   set?: Record<string, string>
+  /** 基準にする差し替え（すでに採用した値）。基準・候補のすべてに重ねる */
+  base?: Record<string, string>
+  /** 候補だけに重ねる差し替え（基準には重ねない）。いくつかの変更を「同時に入れる」ものを、今の既定と比べるときに使う */
+  with?: Record<string, string>
   rounds: number
   boot: number
   tag: string
@@ -55,6 +59,8 @@ function parseArgs(argv: string[]): Args {
     else if (k === '--final') { a.final = true; a.ns = a.ns === 'tune' ? 'ood' : a.ns }
     else if (k === '--force') a.force = true
     else if (k === '--set') a.set = Object.fromEntries(v().split(',').map(kv => kv.split('=') as [string, string]))
+    else if (k === '--base') a.base = Object.fromEntries(v().split(',').map(kv => kv.split('=') as [string, string]))
+    else if (k === '--with') a.with = Object.fromEntries(v().split(',').map(kv => kv.split('=') as [string, string]))
     else if (k === '--rounds') a.rounds = Number(v())
     else if (k === '--boot') a.boot = Number(v())
     else if (k === '--tag') a.tag = v()
@@ -99,6 +105,7 @@ export const DEFAULTS: Tuning = {
   FILL_MAX_FRAMES: 6, FILL_MAX_MS: 200, OUTLIER_LENGTH_RATIO: 1.15, SPIKE_RATIO: 0.5, MIN_VISIBILITY: 0.5,
   BOTTOM_NEAR_FRAMES: 3, ESTIMATED_PENALTY: 0.5, MIRRORED_FACTOR: 0.7, STABLE_MIN: 0.85, STABLE_MAX: 1.15,
   MIN_CONFIDENCE: 0.6, SAFETY_MAX_ESTIMATED: 0.2, BOTTOM_FIT_MS: 200, TOP_REF: 'max', TOP_TOL_K: 0,
+  STABILITY_FOREARM: false, BAR_COUNT: false, HEEL_HOLD_MS: 250, HEEL_Z: 4, HIP_HOLD_MS: 0, HIP_Z: 0, MIRROR_LIVE: false, FALLBACK_COUNT: false,
 }
 
 function runBench(ns: string, sets: number, rawTuning: Tuning | undefined, exercises?: string[]): string {
@@ -115,7 +122,8 @@ function runBench(ns: string, sets: number, rawTuning: Tuning | undefined, exerc
     ...(process.env.BENCH_SHA ? {} : { BENCH_SHA: 'tune' }),
   }
   const t0 = Date.now()
-  const r = spawnSync('npx', ['vitest', 'run', '--config', 'vitest.bench.config.ts'], { cwd: CWD, env, stdio: 'ignore' })
+  const filters = exercises ? exercises.map(e => `${e}.bench-run`) : []
+  const r = spawnSync('npx', ['vitest', 'run', '--config', 'vitest.bench.config.ts', ...filters], { cwd: CWD, env, stdio: 'ignore' })
   if (r.status !== 0 && !existsSync(rows)) throw new Error(`ベンチが失敗しました（${JSON.stringify(tuning)}）`)
   console.log(`[tune] ${ns} ${JSON.stringify(tuning ?? {})}  ${Math.round((Date.now() - t0) / 1000)} 秒`)
   return rows
@@ -144,10 +152,12 @@ const BASE_SLOTS = [
   'repsTempo', 'absEcc', 'absCon', 'sumEcc', 'sumCon', 'repsTime', 'sumAbsDt', 'sumDt',
   // 真横の良い条件（φ<10°・30fps・平滑化あり・隠れなし）だけ
   'g_sets', 'g_ok', 'g_repsAng', 'g_sumCA', 'g_sumAbsCA', 'g_repsTempo', 'g_sumEcc', 'g_sumCon', 'g_absEcc', 'g_absCon', 'g_repsAll', 'g_repsUse',
+  // 隠れのあるセット（プレート・体・ラック）だけ
+  'o_sets', 'o_ok',
   // φ 0〜10 のセットだけ
   'p_repsAng', 'p_sumCB', 'p_sumAbsCB', 'p_repsTime', 'p_sumDt',
 ] as const
-const FAULT_SLOTS = ['jN', 'dN', 'jM', 'dM', 'jC', 'dC'] as const
+const FAULT_SLOTS = ['jN', 'dN', 'jM', 'dM', 'jC', 'dC', 'aC'] as const
 
 class Layout {
   readonly index = new Map<string, number>()
@@ -190,6 +200,7 @@ function buildVectors(L: Loaded): Vectors {
     v[layout.at('nTrue')] = s.nTrue as number
     v[layout.at('matched')] = s.matched as number
     if (good[i]) { v[layout.at('g_sets')] = 1; v[layout.at('g_ok')] = s.ok as number }
+    if (s.occluded === 1) { v[layout.at('o_sets')] = 1; v[layout.at('o_ok')] = s.ok as number }
   })
   const codesOf = (ex: string) => L.meta.faultCodes[ex]
   for (const r of L.reps) {
@@ -235,9 +246,11 @@ function buildVectors(L: Loaded): Vectors {
     const dt = String(r[C.dt])
     const jd = String(r[C.jd])
     codesOf(ex).forEach((code, ci) => {
+      const l = Number(lv[ci])
+      // 判定の対象でなかったレップも「はっきり」の総数に入れる（判定の対象が増減しても、見逃しを同じ分母で比べるため）
+      if (l === 3) v[layout.at(`f:${ex}:${code}:aC`)]++
       if (jd[ci] !== '1') return
       const d = dt[ci] === '1' ? 1 : 0
-      const l = Number(lv[ci])
       if (l === 0) { v[layout.at(`f:${ex}:${code}:jN`)]++; v[layout.at(`f:${ex}:${code}:dN`)] += d }
       else if (l === 1) { v[layout.at(`f:${ex}:${code}:jM`)]++; v[layout.at(`f:${ex}:${code}:dM`)] += d }
       else if (l === 3) { v[layout.at(`f:${ex}:${code}:jC`)]++; v[layout.at(`f:${ex}:${code}:dC`)] += d }
@@ -331,6 +344,8 @@ function scalarsOf(layout: Layout, strata: { ex: string; cell: number }[], S: Fl
       out[`rec.${ex}.${code}`] = div(f('dC'), f('jC')); dir(`rec.${ex}.${code}`, 'high')
       out[`miss.${ex}.${code}`] = f('jC') - f('dC'); dir(`miss.${ex}.${code}`, 'low')
       out[`n_clear.${ex}.${code}`] = f('jC')
+      // 判定の対象でなかった「はっきり」も見逃しに数える（安全 S の判定はこちら）
+      out[`missall.${ex}.${code}`] = f('aC') - f('dC'); dir(`missall.${ex}.${code}`, 'low')
     }
   }
   // 目的関数（層＝種目 × セルの値を、セルごとにそろえて、悪い側 10% の平均）
@@ -356,6 +371,17 @@ function scalarsOf(layout: Layout, strata: { ex: string; cell: number }[], S: Fl
   out['obj.mae_ca'] = worst(maeCaCell, 'low'); dir('obj.mae_ca', 'low')
   const countCell = cellVal(per => mean(ALL_EX.map(ex => div(g(per[ex], 'ok'), g(per[ex], 'sets')))))
   out['obj.count'] = worst(countCell, 'high'); dir('obj.count', 'high')
+  // 後半：bench・pulldown の回数と判定の対象の割合（セルごとにそろえて、悪い側 10% の平均）
+  const BP = ['bench', 'pulldown']
+  out['obj.count_bp'] = worst(cellVal(per => mean(BP.map(ex => div(g(per[ex], 'ok'), g(per[ex], 'sets'))))), 'high'); dir('obj.count_bp', 'high')
+  out['obj.cover_bp'] = worst(cellVal(per => mean(BP.map(ex => div(g(per[ex], 'repsUse'), g(per[ex], 'repsAll'))))), 'high'); dir('obj.cover_bp', 'high')
+  // 隠れのあるセット：セット一致率（rdl・ohp）
+  for (const ex of ALL_EX) { out[`count_occ.${ex}`] = div(g(byEx[ex], 'o_ok'), g(byEx[ex], 'o_sets')); dir(`count_occ.${ex}`, 'high') }
+  out['obj.count_occ'] = mean(['rdl', 'ohp'].map(ex => out[`count_occ.${ex}`])); dir('obj.count_occ', 'high')
+  out['count_occ.all'] = div(g(allT, 'o_ok'), g(allT, 'o_sets')); dir('count_occ.all', 'high')
+  // heel-lift・hip-rise：なしでの誤検出率（低いほど良い）
+  out['obj.heel_fp'] = out['fp.squat.heel-lift']; dir('obj.heel_fp', 'low')
+  out['obj.hip_fp'] = out['fp.bench.hip-rise']; dir('obj.hip_fp', 'low')
   // 主指標の別名（--primary）：obj.<名前>
   out['obj.leg_mae'] = worst(cellVal(per => mean(LEG3.map(ex => div(g(per[ex], 'sumAbsCA'), g(per[ex], 'repsAng'))))), 'low'); dir('obj.leg_mae', 'low')
   return out
@@ -434,7 +460,10 @@ interface Verdict {
 }
 
 /** 許容幅 δ（ood）：悪化の 95% 区間の上限がこれ未満なら「悪化しない」。MAE +0.5°、セット一致率 −1 ポイント、テンポの比 ±0.03（仕様 1 章。設計値・暫定） */
-const DELTA: Record<string, number> = { 'obj.arm_bias': 0.5, 'obj.arm_mae': 0.5, 'obj.mae_ca': 0.5, 'obj.leg_mae': 0.5, 'obj.tempo': 0.03, 'obj.count': 0.01 }
+const DELTA: Record<string, number> = {
+  'obj.arm_bias': 0.5, 'obj.arm_mae': 0.5, 'obj.mae_ca': 0.5, 'obj.leg_mae': 0.5, 'obj.tempo': 0.03, 'obj.count': 0.01,
+  'obj.count_bp': 0.01, 'obj.cover_bp': 0.01, 'obj.count_occ': 0.01, 'obj.heel_fp': 0.01, 'obj.hip_fp': 0.01,
+}
 
 /** mode が ood のとき、T は「悪化しない（O）」の判定になる */
 function judge(cmp: Compared, primary: string, safetyCodes: string[], codes: Record<string, string[]>, mode: 'tune' | 'val' | 'ood' = 'tune'): Verdict {
@@ -480,9 +509,9 @@ function judge(cmp: Compared, primary: string, safetyCodes: string[], codes: Rec
   let S = true
   for (const ex of Object.keys(codes)) for (const code of codes[ex]) {
     if (!safetyCodes.includes(code)) continue
-    const m0 = cmp.base[`miss.${ex}.${code}`]
-    const m1 = cmp.cand[`miss.${ex}.${code}`]
-    if (m1 > m0) { S = false; why.push(`S：${ex}.${code} はっきりの見逃し ${m0}→${m1}`) }
+    const m0 = cmp.base[`missall.${ex}.${code}`]
+    const m1 = cmp.cand[`missall.${ex}.${code}`]
+    if (m1 > m0) { S = false; why.push(`S：${ex}.${code} はっきりの見逃し（判定の対象外も数える） ${m0}→${m1}`) }
     const f0 = cmp.base[`fpm.${ex}.${code}`]
     const f1 = cmp.cand[`fpm.${ex}.${code}`]
     if (Number.isFinite(f1 - f0) && f1 - f0 > 0.02) { S = false; why.push(`S：${ex}.${code} 誤検出率 ${fmt(f0)}→${fmt(f1)}`) }
@@ -536,6 +565,11 @@ function parseValue(s: string): number | string | boolean {
   return Number.isFinite(n) && s.trim() !== '' ? n : s
 }
 
+/** --base で渡された、すでに採用した差し替え */
+function baseOf(args: Args): Tuning {
+  return Object.fromEntries(Object.entries(args.base ?? {}).map(([k, v]) => [k, parseValue(v)]))
+}
+
 function today(): string {
   return new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
 }
@@ -567,7 +601,7 @@ function main(): void {
     const kind = args.final ? 'ood' : 'val'
     const forced = guardConfirm(kind, args.ns, values, args.force)
     const baseRows = runBench(args.ns, sets, undefined, args.exercises)
-    const candRows = runBench(args.ns, sets, values, args.exercises)
+    const candRows = runBench(args.ns, sets, { ...baseOf(args), ...values }, args.exercises)
     logLedger({ kind: 'baseline', ns: args.ns, values: {}, params: [], date: new Date().toISOString(), code })
     logLedger({ kind, ns: args.ns, values, params: Object.keys(values).sort(), date: new Date().toISOString(), code, ...(forced ? { forced: true } : {}) })
     const LA = load(baseRows)
@@ -583,11 +617,11 @@ function main(): void {
   }
 
   // 座標探索
-  const baseRows = runBench(args.ns, sets, undefined, args.exercises)
-  logLedger({ kind: 'baseline', ns: args.ns, values: {}, params: [], date: new Date().toISOString(), code })
+  const baseRows = runBench(args.ns, sets, baseOf(args), args.exercises)
+  logLedger({ kind: 'baseline', ns: args.ns, values: baseOf(args), params: [], date: new Date().toISOString(), code })
   const LA = load(baseRows)
   const A = buildVectors(LA)
-  const fixed: Tuning = {}
+  const fixed: Tuning = { ...baseOf(args), ...Object.fromEntries(Object.entries(args.with ?? {}).map(([k, v]) => [k, parseValue(v)])) }
   const md: string[] = [`# tune（${args.ns}・1 セル ${sets} セット・主指標 ${args.primary}）`, '', `コード ${code}／${today()}／param：${args.params.map(p => p.name).join('・')}`, '']
   const jsonOut: unknown[] = []
   for (let round = 1; round <= args.rounds; round++) {
@@ -644,7 +678,7 @@ function reportMd(title: string, cmp: Compared, v: Verdict, primary: string, isO
   if (v.why.length) L.push('破った項目：', ...v.why.map(w => `- ${w}`), '')
   if (v.warn.length) L.push('点推定だけが許容幅を超えた項目（除外はしない）：', ...v.warn.map(w => `- ${w}`), '')
   L.push('| 指標 | 基準 | 候補 | 差 | 95%区間 |', '| --- | --- | --- | --- | --- |')
-  const show = Object.keys(cmp.base).filter(k => /^(arm_bias|tempo|obj\.|count\.|mae_ca\.[a-z]+$|abs_bias_cb010\.|bias_cb010\.|tempo_ecc\.|tempo_con\.|dt010\.|cover\.|mae_cb\.|miss\.)/.test(k))
+  const show = Object.keys(cmp.base).filter(k => /^(arm_bias|tempo|obj\.|count\.|mae_ca\.[a-z]+$|abs_bias_cb010\.|bias_cb010\.|tempo_ecc\.|tempo_con\.|dt010\.|cover\.|mae_cb\.|miss\.|missall\.)/.test(k))
   for (const k of show) L.push(`| ${k} | ${fmt(cmp.base[k])} | ${fmt(cmp.cand[k])} | ${fmt(cmp.cand[k] - cmp.base[k])} | ${fmt(cmp.ci[k][0])}〜${fmt(cmp.ci[k][1])} |`)
   return L.join('\n')
 }
