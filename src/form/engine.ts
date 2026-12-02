@@ -155,6 +155,8 @@ interface ActiveRep {
   post?: { crossT: number; peak: number; peakT: number; peakFrame: MeasureFrame; angles: number[] }
   /** レップ開始時点の直近の角度の履歴（開始の決め直し用。BOTTOM_FIT_MS > 0 のときだけ使う） */
   pre?: { t: number; a: number }[]
+  /** 開始前の肘の角度の履歴（BAR_TEMPO_ELBOW のときだけ。バーの高さで数えるレップのテンポの決め直し用） */
+  preElbow?: { t: number; a: number }[]
   /** 開始前の伸びきりの区間のコマ（heel-lift の基準。HEEL_HOLD_MS・HEEL_Z のとき measureRep に渡す） */
   topFrames?: MeasureFrame[]
   /** 代わりの信号（FALLBACK_COUNT）で数えたコマの数と、その擬似角度の最小（時刻つき） */
@@ -200,6 +202,8 @@ export class RepTracker {
   private topAngles: number[] = []
   /** 直近 HISTORY_MS 分の（時刻, 主角度）。レップ開始の時刻をさかのぼって決めるのに使う */
   private history: { t: number; a: number }[] = []
+  /** 肘の角度の履歴（BAR_TEMPO_ELBOW のときだけ溜める） */
+  private elbowHistory: { t: number; a: number }[] = []
   private stats: SetStats = { segA: [], segB: [], worldLen: [], firstVelocities: [] }
   /** 関節ごとに、直前に受け入れた位置（飛びの判定用）と、飛びと判定した連続回数 */
   private last: Partial<Record<Joint, { x: number; y: number; t: number }>> = {}
@@ -370,6 +374,10 @@ export class RepTracker {
       if (frame.worldLen !== undefined) this.stats.worldLen.push(frame.worldLen)
       this.history.push({ t: timeMs, a })
       while (this.history.length > 1 && timeMs - this.history[0].t > HISTORY_MS) this.history.shift()
+      if (this.barMode && this.T.BAR_TEMPO_ELBOW && angles.elbow !== undefined) {
+        this.elbowHistory.push({ t: timeMs, a: angles.elbow })
+        while (this.elbowHistory.length > 1 && timeMs - this.elbowHistory[0].t > HISTORY_MS) this.elbowHistory.shift()
+      }
     }
     let liveCue: string | undefined
 
@@ -393,6 +401,7 @@ export class RepTracker {
         this.rep = {
           startT: this.lookbackStart(ref - this.tol, timeMs), minAngle: Infinity, minT: timeMs, startMax: ref, ranges: {},
           frames: [], lead: this.leadFrame, ...(this.T.BOTTOM_FIT_MS > 0 ? { pre: this.history.map(h => ({ ...h })) } : {}),
+          ...(this.barMode && this.T.BAR_TEMPO_ELBOW ? { preElbow: this.elbowHistory.map(h => ({ ...h })) } : {}),
           ...(this.T.HEEL_HOLD_MS > 0 || this.T.HEEL_Z > 0 ? { topFrames: [...this.topFrames] } : {}),
         }
         this.prevAngle = a
@@ -495,6 +504,7 @@ export class RepTracker {
 
   reset(): void {
     this.history = []
+    this.elbowHistory = []
     this.recent = {}
     this.side = undefined
     this.armed = false
@@ -825,6 +835,19 @@ export class RepTracker {
       const bounds = reboundBounds(full, fin.minT, rep.startMax, this.tol)
       if (bounds.startT !== undefined) rep.startT = bounds.startT
       if (bounds.endT !== undefined && bounds.endT > fin.minT) endT = bounds.endT
+    }
+
+    // バーの高さで数えたレップのテンポ（BAR_TEMPO_ELBOW）：数え・最下点はバーのまま、開始・終了だけ肘の 2D 角度の系列で伸びきりに戻った点に決め直す。
+    // バーの高さは伸びきり付近で肘の角度に対して変化が小さく（余弦の関係）、戻った時刻がずれるため
+    if (this.barMode && this.T.BAR_TEMPO_ELBOW) {
+      const el = frames.filter(f => f.visible && f.angles?.elbow !== undefined).map(f => ({ t: f.t, a: f.angles?.elbow as number }))
+      if (el.length >= 3) {
+        const full = [...(rep.preElbow ?? []).filter(p => p.t < el[0].t), ...el]
+        const ref = Math.max(...full.map(p => p.a), rep.lead?.angles?.elbow ?? -Infinity)
+        const bounds = reboundBounds(full, fin.minT, ref, this.tol)
+        if (bounds.startT !== undefined) rep.startT = bounds.startT
+        if (bounds.endT !== undefined && bounds.endT > fin.minT) endT = bounds.endT
+      }
     }
 
     // バーの高さで数えたレップ：minAngle・maxAngle は肘の 2D の角度（記録用。画面には出さない）。肘が見えなかったレップは「回数のみ」

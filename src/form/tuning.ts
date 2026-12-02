@@ -70,6 +70,8 @@ export interface FormTuning {
   STABILITY_FOREARM: boolean
   /** bench・pulldown：数えと深さを、バーの高さ（肩から手首の縦距離 ÷ 伸びきりの値）で測る。false なら肘の角度 */
   BAR_COUNT: boolean
+  /** BAR_COUNT のとき、テンポ（下ろす・上げる秒数）の開始・終了だけを肘の 2D の角度の系列から出し直す（数え・最下点はバーの高さのまま） */
+  BAR_TEMPO_ELBOW: boolean
   /** heel-lift：かかとの上昇が「この時間（ミリ秒）続いた量」だけを数える。0 なら従来（最大値） */
   HEEL_HOLD_MS: number
   /** heel-lift：しきい値の下限を Z × 立位で推定したゆれ（SD）にする。0 なら一般のしきい値だけ */
@@ -109,6 +111,7 @@ export const DEFAULT_TUNING: Readonly<FormTuning> = Object.freeze({
   TOP_TOL_K: 0,
   STABILITY_FOREARM: false,
   BAR_COUNT: false,
+  BAR_TEMPO_ELBOW: false,
   HEEL_HOLD_MS: 250,
   HEEL_Z: 4,
   HIP_HOLD_MS: 0,
