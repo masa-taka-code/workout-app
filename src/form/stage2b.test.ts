@@ -1,6 +1,6 @@
 /**
  * 2回目・後半（bench・pulldown の計測方法、heel-lift・hip-rise の持続量、隠れでの数え）の部品の確認。
- * 既定はすべてオフ（今の動作）。ここでは、オンにしたときの動きと、既定で何も変わらないことを確かめる。
+ * BAR_COUNT・BAR_TEMPO_ELBOW は既定でオン、他は既定オフ（今の動作）。
  */
 import { describe, expect, it } from 'vitest'
 import { analyzeSet } from './analysis'
@@ -9,7 +9,8 @@ import { toAspectCorrected } from './geometry'
 import { sustainedMax } from './measure'
 import { makeScene } from './synthetic'
 import type { SceneSpec } from './synthetic'
-import type { FormContext, RepResult } from './types'
+import type { FormContext, RepMetrics, RepResult } from './types'
+import { ohpPose, repPath } from './testPoses'
 import { depthText, countOnlyReps } from '../components/reportFormat'
 
 const ctx = (key: FormContext['key']): FormContext => ({ key, exerciseId: 'ex1', weight: 60, history: [] })
@@ -40,14 +41,39 @@ describe('sustainedMax（続いた上昇量）', () => {
 
 describe('バーの高さで数える（BAR_COUNT）', () => {
   const spec: SceneSpec = { exercise: 'bench', reps: REPS, camera: { yawDeg: 0 }, seed: 11 }
-  it('オンにすると barCounted・barTravel が付き、回数は変わらない', () => {
-    const off = run(spec, {})
-    const on = run(spec, { BAR_COUNT: true, STABILITY_FOREARM: true })
+  it('既定（オン）では barCounted・barTravel が付き、回数は変わらない。BAR_COUNT: false なら肘の角度で数える', () => {
+    const off = run(spec, { BAR_COUNT: false })
+    const on = run(spec, { STABILITY_FOREARM: true })
     expect(on.length).toBe(off.length)
     expect(on.length).toBe(5)
     expect(on.every(r => r.metrics?.barCounted === true)).toBe(true)
     expect(on.every(r => (r.metrics?.barTravel ?? 0) > 0.1)).toBe(true)
     expect(off.some(r => r.metrics?.barCounted)).toBe(false)
+  })
+  it('既定（バーの高さで数える）でも bench の barPathDrift・hipRise・velocityLossPct・concentricVelocity が出る', () => {
+    const reps = run(spec, {})
+    expect(reps.length).toBe(5)
+    expect(reps.every(r => r.metrics?.barCounted === true)).toBe(true)
+    const ms: RepMetrics[] = reps.map(r => (r.metrics ?? {}) as RepMetrics)
+    for (const k of ['barPathDrift', 'velocityLossPct', 'concentricVelocity'] as const) {
+      expect(ms.some(x => x[k] !== undefined), k).toBe(true)
+    }
+    expect(ms.some(x => x.hipRise !== undefined), 'hipRise').toBe(true)
+    // timeInStretch は肘の角度が前提の指標なので、バーの高さで数えるときは出さない（measure.ts の仕様）
+    expect(ms.every(x => x.timeInStretch === undefined)).toBe(true)
+  })
+  it('既定（バーの高さで数える）でも pulldown の velocityLossPct が出る（2 レップ目が遅ければ 0 より大きい）', () => {
+    const frames = [
+      ...repPath({ top: 170, bottoms: [60], downSec: 1, upSec: 1, startMs: 1000 }),
+      ...repPath({ top: 170, bottoms: [60], downSec: 2, upSec: 1, startMs: 5000 }),
+    ]
+    const tr = new RepTracker('pulldown', undefined, { BOTTOM_FIT_MS: 0 })
+    for (const f of frames) tr.push(ohpPose(f.angle), f.t)
+    const reps = tr.flush()
+    expect(reps).toHaveLength(2)
+    expect(reps[0].metrics?.barCounted).toBe(true)
+    expect(reps[0].metrics?.velocityLossPct).toBe(0)
+    expect(reps[1].metrics?.velocityLossPct as number).toBeGreaterThan(20)
   })
   it('バーの高さで数えた bench は、基準が無ければ「浅い」を出さず、注記を出す', () => {
     const on = run(spec, { BAR_COUNT: true })

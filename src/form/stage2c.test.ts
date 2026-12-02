@@ -25,12 +25,12 @@ function run(tuning: Record<string, unknown>, hideElbow = false): { reps: RepRes
 }
 
 describe('BAR_TEMPO_ELBOW', () => {
-  it('既定はオフ', () => {
-    expect(DEFAULT_TUNING.BAR_TEMPO_ELBOW).toBe(false)
+  it('既定はオン', () => {
+    expect(DEFAULT_TUNING.BAR_TEMPO_ELBOW).toBe(true)
   })
   it('オンでも回数・最下点の時刻は変わらず、テンポは肘の系列の定義（真値）に近づく（または同等）', () => {
-    const off = run({})
-    const on = run({ BAR_TEMPO_ELBOW: true })
+    const off = run({ BAR_TEMPO_ELBOW: false })
+    const on = run({})
     expect(on.reps.length).toBe(off.reps.length)
     expect(on.reps.length).toBe(5)
     expect(on.reps.map(r => r.bottomT)).toEqual(off.reps.map(r => r.bottomT))
@@ -38,8 +38,8 @@ describe('BAR_TEMPO_ELBOW', () => {
     expect(err(on.reps)).toBeLessThanOrEqual(err(off.reps) + 1e-9)
   })
   it('肘が見えないコマばかりのときは、オフと同じ値になる', () => {
-    const off = run({}, true)
-    const on = run({ BAR_TEMPO_ELBOW: true }, true)
+    const off = run({ BAR_TEMPO_ELBOW: false }, true)
+    const on = run({}, true)
     expect(on.reps).toEqual(off.reps)
   })
 })

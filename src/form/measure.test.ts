@@ -34,8 +34,9 @@ function runAll(
   frames: PathFrame[],
   make: (f: PathFrame, i: number) => Pose,
   world?: (f: PathFrame, i: number) => Pose | undefined,
+  tuning: Record<string, unknown> = {},
 ): RepResult[] {
-  const t = new RepTracker(key, undefined, { BOTTOM_FIT_MS: 0 })
+  const t = new RepTracker(key, undefined, { BOTTOM_FIT_MS: 0, ...tuning })
   let reps: RepResult[] = []
   frames.forEach((f, i) => {
     reps = t.push(make(f, i), f.t, world?.(f, i)).reps
@@ -359,19 +360,21 @@ describe('squat の指標', () => {
 })
 
 describe('bench の指標', () => {
+  // benchPose は手首が肩より下にある合成姿勢で、バーの高さでは数えられない。肘の角度で数える従来の方式（BAR_COUNT: false）の確認
+  const ELBOW_COUNT = { BAR_COUNT: false }
   const down = { top: 170, bottoms: [60], downSec: 1.5, upSec: 1 }
 
   it('barPathDrift：1レップ目は 0、2レップ目が 0.05 横にずれていれば、前腕 0.2 に対して 0.25', () => {
     const frames = concat([down, down])
     const half = repPath({ ...down, startMs: 1000 }).length
-    const reps = runAll('bench', frames, (f, i) => (i < half ? benchPose(f.angle) : shiftPose(benchPose(f.angle), 0.05)))
+    const reps = runAll('bench', frames, (f, i) => (i < half ? benchPose(f.angle) : shiftPose(benchPose(f.angle), 0.05)), undefined, ELBOW_COUNT)
     expect(reps).toHaveLength(2)
     expect(m(reps[0]).barPathDrift).toBe(0)
     expect(m(reps[1]).barPathDrift).toBeCloseTo(0.25, 2)
   })
 
   it('同じ軌道なら 2 レップ目も 0', () => {
-    const reps = runAll('bench', concat([down, down]), (f) => benchPose(f.angle))
+    const reps = runAll('bench', concat([down, down]), (f) => benchPose(f.angle), undefined, ELBOW_COUNT)
     expect(m(reps[1]).barPathDrift).toBeCloseTo(0, 3)
   })
 
@@ -385,14 +388,14 @@ describe('bench の指標', () => {
       p[LM.rightHip] = { x: 0.4, y, z: 0, visibility: 1 }
       return p
     }
-    const up = runAll('bench', frames, make(0.05))
+    const up = runAll('bench', frames, make(0.05), undefined, ELBOW_COUNT)
     expect(up).toHaveLength(1)
     expect(m(up[0]).hipRise).toBeCloseTo(0.2, 2)
-    expect(m(runAll('bench', frames, make(0))[0]).hipRise).toBe(0)
+    expect(m(runAll('bench', frames, make(0), undefined, ELBOW_COUNT)[0]).hipRise).toBe(0)
   })
 
   it('肘が 100° 以下にいた時間の割合 timeInStretch が出る', () => {
-    const reps = runAll('bench', concat([down]), (f) => benchPose(f.angle))
+    const reps = runAll('bench', concat([down]), (f) => benchPose(f.angle), undefined, ELBOW_COUNT)
     expect(m(reps[0]).timeInStretch).toBeGreaterThan(0)
     expect(m(reps[0]).timeInStretch).toBeLessThan(1)
   })
@@ -534,7 +537,8 @@ describe('追加6種目の指標', () => {
       { top: 170, bottoms: [60], downSec: 1, upSec: 1 },
       { top: 170, bottoms: [60], downSec: 2, upSec: 1 },
     ])
-    const reps = runAll('pulldown', pd, (f) => ohpPose(f.angle))
+    // 肘の角度で数える従来の方式での確認（既定のバーの高さでも出ることは stage2c.test.ts）
+    const reps = runAll('pulldown', pd, (f) => ohpPose(f.angle), undefined, { BAR_COUNT: false })
     expect(reps).toHaveLength(2)
     expect(m(reps[0]).velocityLossPct).toBe(0)
     // pulldown の top を 130° に下げたため、計測区間（130° 未満）が短くなりフレームの刻みの影響が増える。許容を 8 → 12 に広げた（2026-11-26）
@@ -597,7 +601,7 @@ describe('RepTracker と metrics', () => {
   })
 
   it('reset の後は、セットの統計（1レップ目の軌道・速度の基準）も捨てる', () => {
-    const t = new RepTracker('bench', undefined, { BOTTOM_FIT_MS: 0 })
+    const t = new RepTracker('bench', undefined, { BOTTOM_FIT_MS: 0, BAR_COUNT: false })
     const frames = concat([{ top: 170, bottoms: [60], downSec: 1.5, upSec: 1 }])
     for (const f of frames) t.push(benchPose(f.angle), f.t)
     t.reset()

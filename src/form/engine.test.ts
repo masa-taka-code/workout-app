@@ -45,7 +45,7 @@ describe('geometry', () => {
     expect(c.angles.elbow).toBeCloseTo(80, 3)
     expect(c.angles.upperArm).toBeCloseTo(20, 3)
     expect(c.angles.torso).toBeCloseTo(10, 3)
-    const b = new RepTracker('bench').push(benchPose(120), 0)
+    const b = new RepTracker('bench', undefined, { BAR_COUNT: false }).push(benchPose(120), 0)
     expect(b.angles.elbow).toBeCloseTo(120, 3)
   })
   it('角度は直近3フレームの中央値で外れ値だけを除く（2フレームのときは平均）', () => {
@@ -256,15 +256,16 @@ describe('基準（baseline）', () => {
 })
 
 describe('ベンチプレス', () => {
+  // 肘の角度で数える従来の方式（BAR_COUNT: false）の確認。benchPose は手首が肩より下で、バーの高さでは数えられない
   const path = (bottom: number) => repPath({ top: 170, bottoms: [bottom], downSec: 1.5, upSec: 1 })
   it('胸まで下ろせば減点なし', () => {
-    const t = new RepTracker('bench')
+    const t = new RepTracker('bench', undefined, { BAR_COUNT: false })
     const { last } = run(t, path(60), (f) => benchPose(f.angle))
     expect(last.reps).toHaveLength(1)
     expect(last.reps[0].issues).toEqual([])
   })
   it('最小角度が 100° より大きいと shallow で 25 点減点', () => {
-    const t = new RepTracker('bench')
+    const t = new RepTracker('bench', undefined, { BAR_COUNT: false })
     const { last } = run(t, path(110), (f) => benchPose(f.angle))
     expect(issueCodes(last.reps[0])).toEqual(['shallow'])
     expect(last.reps[0].issues[0].message).toBe('バーを胸まで下ろせていない')
