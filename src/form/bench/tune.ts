@@ -201,6 +201,12 @@ function buildVectors(L: Loaded): Vectors {
     v[layout.at('matched')] = s.matched as number
     if (good[i]) { v[layout.at('g_sets')] = 1; v[layout.at('g_ok')] = s.ok as number }
     if (s.occluded === 1) { v[layout.at('o_sets')] = 1; v[layout.at('o_ok')] = s.ok as number }
+    // 真のレップすべて（アプリが数えられなかったものも含む）の「はっきり」の数。truthLv は code 順に「なし,軽い,境目,はっきり」を ';' で連結
+    const ex = s.ex as string
+    const tl = String(s.truthLv ?? '').split(';')
+    L.meta.faultCodes[ex].forEach((code, ci) => {
+      v[layout.at(`f:${ex}:${code}:aC`)] += Number(tl[ci]?.split(',')[3] ?? 0) || 0
+    })
   })
   const codesOf = (ex: string) => L.meta.faultCodes[ex]
   for (const r of L.reps) {
@@ -247,8 +253,6 @@ function buildVectors(L: Loaded): Vectors {
     const jd = String(r[C.jd])
     codesOf(ex).forEach((code, ci) => {
       const l = Number(lv[ci])
-      // 判定の対象でなかったレップも「はっきり」の総数に入れる（判定の対象が増減しても、見逃しを同じ分母で比べるため）
-      if (l === 3) v[layout.at(`f:${ex}:${code}:aC`)]++
       if (jd[ci] !== '1') return
       const d = dt[ci] === '1' ? 1 : 0
       if (l === 0) { v[layout.at(`f:${ex}:${code}:jN`)]++; v[layout.at(`f:${ex}:${code}:dN`)] += d }
@@ -344,7 +348,7 @@ function scalarsOf(layout: Layout, strata: { ex: string; cell: number }[], S: Fl
       out[`rec.${ex}.${code}`] = div(f('dC'), f('jC')); dir(`rec.${ex}.${code}`, 'high')
       out[`miss.${ex}.${code}`] = f('jC') - f('dC'); dir(`miss.${ex}.${code}`, 'low')
       out[`n_clear.${ex}.${code}`] = f('jC')
-      // 判定の対象でなかった「はっきり」も見逃しに数える（安全 S の判定はこちら）
+      // 真のレップすべての「はっきり」（アプリが数え損ねたレップも含む）から、検出したはっきりを引く。数えられるレップが増減しても分母は変わらない（安全 S の判定はこちら）
       out[`missall.${ex}.${code}`] = f('aC') - f('dC'); dir(`missall.${ex}.${code}`, 'low')
     }
   }
@@ -511,7 +515,7 @@ function judge(cmp: Compared, primary: string, safetyCodes: string[], codes: Rec
     if (!safetyCodes.includes(code)) continue
     const m0 = cmp.base[`missall.${ex}.${code}`]
     const m1 = cmp.cand[`missall.${ex}.${code}`]
-    if (m1 > m0) { S = false; why.push(`S：${ex}.${code} はっきりの見逃し（判定の対象外も数える） ${m0}→${m1}`) }
+    if (m1 > m0) { S = false; why.push(`S：${ex}.${code} はっきりの見逃し（数え損ねたレップ・判定の対象外も数える） ${m0}→${m1}`) }
     const f0 = cmp.base[`fpm.${ex}.${code}`]
     const f1 = cmp.cand[`fpm.${ex}.${code}`]
     if (Number.isFinite(f1 - f0) && f1 - f0 > 0.02) { S = false; why.push(`S：${ex}.${code} 誤検出率 ${fmt(f0)}→${fmt(f1)}`) }
